@@ -37,8 +37,9 @@ column...) with a few clicks, using predefined methods, with a preview before th
   are widened. Auto tries another direction if the smallest offset cannot fit. Impossible routes
   are rejected with suggestions before Apply. Min. straight is the *finished* straight length
   left after the fittings are placed. On first Apply for a tray type/size the tool measures the
-  real fitting take-up (side/up/down elbows of each angle, test-placed next to the tray in a
-  transaction that is always rolled back, cached per session by type id + size) and plans every
+  real fitting take-up (side/up/down elbows of each angle, each probe in its own rolled-back
+  subtransaction inside an always-rolled-back transaction, cached per session by type id + size)
+  and plans every
   straight as Min. straight + the take-up of the fittings at its ends (detours: 2 x take-up at the
   plan's angle; spatial bridges: per joint, including the measured union take-up where the route
   meets a tray end-on). Unmeasured angles fall back to
@@ -86,6 +87,21 @@ column...) with a few clicks, using predefined methods, with a preview before th
   tray is detected automatically and the tee position slides along the main tray to the best
   route. The main tray is split, the tee placed with `NewTeeFitting`; tee take-up is measured
   like elbows. The status line says which join was detected.
+- **Bridge cut points**: "Cut back A/B (mm)" cut each tray's free end back before routing (blank =
+  0); "Pick cut points" clicks a point on each tray and fills in the distance from its free end;
+  "Reset" clears them. The user's cut is a starting point: Auto may pull the end back further if the
+  fittings need room (the summary separates "Your cut-back" from the extra pull-back). A cut that
+  leaves less than a fitting plus the minimum straight is refused. For a tee only the branch is cut.
+  The boxes clear after Apply (the ends have moved) and come back on Revert.
+- **Automatic pull-back (bridge)**: in-line bridges whose fittings do not fit the gap now pull the
+  free end(s) back (same 100-1500 mm steps and limits as spatial bridges) instead of failing; the
+  preview shows the removed part dashed with an orange cut marker.
+- **Cut back past fittings (bridge, opt-in)**: when a tray is too short for its fittings, the error
+  suggests ticking "Allow cutting back past fittings". The planner then tries the next equal-size,
+  level straight back along the tray's connected run (one side, the other side, both, then one
+  straight further; never a tee's main tray). The plan warns which elements it DELETES, the preview
+  shows them dashed, options are labelled "CUT BACK" and cost more. Apply asks a second Yes/No that
+  lists the deleted elements (No changes nothing); Revert uses Revit Undo to bring them back.
 - **Revert last route**: restores original tray geometry and connections, removes only the tool's
   last created elements, and restores the original tray/obstacle/cut-point selection for another
   attempt. No transaction remains open between actions. Any other model transaction (including
@@ -107,7 +123,8 @@ column...) with a few clicks, using predefined methods, with a preview before th
   what was relaxed; selecting one loads those values into Parameters and the status names each
   overridden limit with your own value; Apply asks Yes/No first; settings are saved with your own
   limits, not the relaxed ones (unless you edit those boxes afterwards). The search
-  stops after 25 s. Changing the picks clears the list.
+  is bounded by the shared operation budget below, including test builds. It may return fewer
+  than 5 verified routes. Changing the picks clears the list.
 - **Preview**: live WPF canvas (side view for over/under, plan view for left/right) with the existing
   tray, removed part, obstacle + clearance, new route, cut points and offset label; summary of cuts,
   segments, fittings and added length; warnings (e.g. manual offset still clashes).
@@ -129,13 +146,14 @@ column...) with a few clicks, using predefined methods, with a preview before th
   created elements are checked, because pyRevit's `Transaction` swallows commit failures.
 - Apply re-reads the trays from the model and re-plans, so the preview is never applied to stale
   geometry. Selected host/linked obstacles are also refreshed before applying. All current
-  selection obstacles are retained (not silently capped at 20); oversized geometry falls back
-  to a complete bounding-box envelope with a logged warning.
+  selection obstacles are retained up to 64; larger selections are explicitly rejected, not
+  truncated. Planning always uses complete conservative bounding-box envelopes, shown in the UI;
+  no face triangulation is performed. Rotated/irregular geometry may need extra space.
 - Before commit, the created trays/fittings are intersected (Revit solids,
   `BooleanOperationsUtils`) with every selected host/linked obstacle. A real clash rolls back the
   whole route and names the obstacle (unless the user already accepted a "will still clash" manual
-  offset). Clearance itself is enforced by the planner, not by this check. Solid pairs Revit cannot
-  intersect are reported as a warning to check visually. In-line bridges keep their 45/60/30-degree
+  offset). Clearance itself is enforced by the planner, not by this check. Incomplete solid checks
+  now reject and roll back the route, rather than allowing an unchecked result. In-line bridges keep their 45/60/30-degree
   routes; they only fall back to the 90-degree spatial search if the planned route would clash.
 - Revert disconnects trial elements before deleting them and refuses if the deletion would remove
   the source trays, their original neighbours or any other tray/fitting outside the route (internal
@@ -166,7 +184,8 @@ column...) with a few clicks, using predefined methods, with a preview before th
   drop next to a beam), the planner pulls the free tray end(s) back along the tray in steps of
   100-1500 mm (never more than half a tray, always leaving one minimum straight) and keeps the
   route with the least new + removed tray; the summary shows "Tray ends pulled back..." and
-  Revert restores the original ends. Only free ends are moved. When large measured fittings
+  Revert restores the original ends. Only free ends are moved (cutting back past fittings is
+  opt-in and limited to 2 straights back along the run). When large measured fittings
   still leave only a long loop, the preview
   warns ("fittings need more room"); move a tray end or obstacle selection if it is unacceptable.
 - Spatial search has coordinate/state/edge limits and can reject complex cases with a clear
@@ -248,3 +267,75 @@ column...) with a few clicks, using predefined methods, with a preview before th
     option is marked RELAXED; selecting it shows "Option 1 is RELAXED - it goes below your limits:
     ... Min. straight 250 mm (yours: 500 mm) ..." and Apply asks Yes/No (No builds nothing). After
     closing and reopening, Min. straight is still 500 mm.
+21. Resource safety: opening/picking a tray must not create fitting probes. Type several digits
+    quickly: Apply disables immediately, then one preview runs after ~350 ms without input.
+    Complex previews must stop with a useful limit message; use Regenerate for a larger budget.
+22. Start Regenerate, confirm, then Cancel during probing/search/test build. Expect a cancellation
+    message, no temporary trays/fittings and no committed route. Repeat Apply cancellation and
+    check original connections and tray lengths. Answer No at each confirmation: no probes or edits.
+23. Select more than 64 obstacles: expect an explicit refusal, with no silent omissions. Try a
+    detailed imported/linked family: preview must not tessellate it; inspect the conservative
+    envelope and any additional routing space. An oversized solid or failed Boolean during
+    validation must stop the route, not commit an unchecked result.
+24. Repeat Regenerate/Apply/Revert/close on a disposable large model while watching Revit CPU
+    and private memory in Task Manager. No more than one fitting probe should exist at a time
+    (two straights + elbow, or three straights + tee). Confirm memory stabilises rather than
+    increasing on every run; Python mocks cannot prove native memory release or crash prevention.
+25. Bridge cut points: bridge two in-line trays, type 500 in "Cut back A": the preview shows the
+    removed 500 mm dashed with an orange marker and the summary "Your cut-back: first tray 500 mm".
+    "Pick cut points" and click on each tray: the boxes fill with the distances. Apply: tray A ends
+    500 mm shorter and the boxes clear; Revert restores the end and the box values.
+26. Bridge two in-line trays whose gap is too short for an Over route's fittings: instead of
+    "too short", the route pulls an end back ("Tray ends pulled back ...").
+27. Cut back past fittings: make a short (~500 mm) tray joined by an elbow/union to a long straight
+    and bridge its free end to another tray with an obstacle right at the short tray's end. The
+    error suggests the checkbox; tick it: the preview shows the short tray dashed and the warning
+    "DELETES 2 existing element(s)". Apply: answer No at the second prompt (nothing changes), then
+    Yes: the short tray and fitting are deleted and the route joins the long straight. Revert
+    (Revit Undo) restores them.
+
+## 7. Resource audit (2026-11)
+
+The reported crashes cannot be reproduced without Revit or a crash journal. The audit found and
+addressed these concrete resource/failure paths; these are risks, not proven crash diagnoses:
+
+| Risk in the previous implementation | Safeguard |
+|---|---|
+| Only the outer options loop checked time; nested trims, tee slides, fitting variants and each A* search could restart expensive work | One shared deadline and Cancel for the whole action, plus per-candidate work counters; stop exceptions escape retry handlers |
+| A* checked accepted edges/visited states but not all generated moves or queued records | Generated-move and collision-test counters; 30,000 records/heap entries per search |
+| Every keystroke synchronously replanned | 350 ms debounce, immediate Apply invalidation, 0.75 s live-planning budget; cached selected-option preview |
+| A single native face triangulation could allocate a huge mesh before the triangle cap was checked | No tessellation: six bounding-envelope faces per obstacle, at most 64 obstacles |
+| All fitting probes stayed in one transaction until its final rollback and copied unrelated project parameters | One rolled-back subtransaction per probe, copying only type/size; deterministic transaction disposal |
+| Regenerate rebuilt geometry/Boolean pairs for every trial, including distant objects | Bounding-box broad phase, one obstacle's owned geometry at a time, disposal of geometry copies and Boolean results |
+| Native geometry recursion/solid complexity and Boolean work were unbounded | Depth 8, 512 geometry objects, 128 solids, 10,000 total faces, 1,000 faces per solid and 128 Boolean calls per Apply or per trial build |
+| Broad fitting/probe catches could continue after regeneration failure or cache a failed measurement as success | Abort native failures immediately; no failed measurement cache; faulted window refuses further actions |
+| Rapid clicks could queue repeated heavy actions or close/dispose an executing event | One pending/running action; window disabled during work; separate cancellable progress; close waits for completion/rollback |
+| Revert materialised every tray/fitting ID in the project | Stream the collector with a 50,000-ID budget and disposal; use native Revit Undo if that limit prevents Revert |
+
+Queued actions have a **25 s cooperative work budget**, excluding time spent answering prompts or
+picking. A single planning candidate gets at most 3 s and its own work counters, so one heavy variant cannot
+starve the others; the action deadline and Cancel are always shared. Regenerate
+normally spends at most 12 s on its first planning pass and reserves 5 s of remaining operation time
+for verification. Its relaxed pass has no independent extension of the operation deadline. At most
+9 test builds are attempted across both passes, each with its own geometry/Boolean counters. Search
+limits per planning candidate (including its nested trims, tee slides and fitting variants) are 160
+search starts, 60,000 heap pops, 750,000 generated moves and 5,000,000 obstacle-box intersection tests.
+No built route may exceed 64 planned segments. When optimisation runs out of budget after finding
+a clear route, it keeps that route with an explicit warning; it never substitutes an unchecked one.
+Cancellation still aborts, and Apply checks the operation deadline again before committing.
+
+These are work/allocation bounds, **not an absolute process-memory ceiling or hard wall-clock
+timeout**. Revit owns native geometry extraction, fitting insertion, regeneration, Boolean
+operations, failure processing and rollback; Python cannot safely preempt those calls. Models or
+families that crash inside one such call still need Revit investigation. All model API work stays
+on the ExternalEvent thread; no background Revit API access or forced garbage collection was added.
+Target remains IronPython 2.7 / pyRevit 4.8.x-6.x / Revit 2023-2025. Local Revit API XML/assemblies
+are unavailable in the Linux workspace; native lifetime, family behaviour, progress/cancellation,
+and actual CPU/private-memory stability require the acceptance checks above.
+
+Validation in this workspace: 531 unit tests run (530 passed, one IronPython/.NET-only test
+skipped), including 154 coordinator tests; changed scripts pass `py_compile` and Pylance syntax
+checks. These are mock/pure-Python results, not a live Revit certification.
+[Revit's Regenerate documentation](https://www.revitapidocs.com/2023/22468e2c-9772-8478-0816-c9759aa43428.htm)
+explicitly prohibits continuing document reads after `RegenerationFailedException`; the coordinator
+now propagates that failure through probe/fitting handlers and stops the window.

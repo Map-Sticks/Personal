@@ -320,8 +320,12 @@ obstacle than the clearance, and the summary reports the actual gap to the obsta
 A clash at a free tray end moves that end sideways/over/under (e.g. past a wall); a clash at a
 connected end re-routes the connected run (up to 7 straights). In Bridge mode, clicking along the
 side of the second tray (or a free end pointing at its side) tees into it instead of joining its end.
+Bridge cut points ("Cut back A/B" in mm, or **Pick cut points**) pull each free end back before
+routing; Auto may pull further when the fittings need room, also for in-line bridges. Optionally,
+**Allow cutting back past fittings** lets a too-short tray be replaced by the next straight of its
+run: the preview shows what is deleted, and Apply lists it and asks before deleting anything.
 **Regenerate options** re-reads the picks, tries every direction and bend angle with your clearance
-and minimum settings, test-builds the best routes (always undone) and lists the top 5 to pick from.
+and minimum settings, test-builds the best routes (always undone) and lists up to 5 to pick from.
 Only if nothing fits your settings does it offer **RELAXED** options (shorter elbow legs, bend
 radius down to 150 mm, half the Min. straight; never less clearance). These name the limits they
 break, ask for confirmation before Apply and are never saved as your settings.
@@ -330,6 +334,16 @@ another attempt; subsequent model edits disable it for safety. Before commit the
 solid-intersected with the selected obstacles and rolled back on a real clash. See
 [Cable Tray Coordinator context and Revit acceptance checks](CustomPyRevit.extension/ETC%20PyTools.tab/Electrical.panel/CableTrayCoordinator.pushbutton/CONTEXT.md);
 actual Revit validation is still required.
+
+**Resource safeguards:** planning uses conservative obstacle bounding envelopes rather than
+tessellating detailed families. This may leave extra space around irregular objects. Select at most
+64 nearby obstacles; oversized selections are rejected, never silently truncated. Typing is
+debounced, live planning has a 0.75 s budget, and each queued operation shares a 25 s work budget
+across fitting probes, searches and test builds, with additional search/memory/geometry limits.
+Apply and Regenerate ask before temporary/model changes and show cancellable progress. Probes are
+rolled back individually; cancellation or an incomplete clash check cannot leave an applied route.
+Limits are cooperative: a single native Revit call and rollback cannot be interrupted, so they can
+exceed the budget. Crash-free operation still needs validation with your Revit families and models.
 
 `Parameter Browser WebView` (shown as **Parameter WebView** in the Electrical panel, **pyRevit 7+**)
 is the same read-only browser rendered as HTML in pyRevit 7's WebView2 output window, following

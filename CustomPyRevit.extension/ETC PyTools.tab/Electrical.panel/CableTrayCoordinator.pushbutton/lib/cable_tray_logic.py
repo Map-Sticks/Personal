@@ -11,9 +11,69 @@ from __future__ import division
 
 import math
 import heapq
+import time
 
 MM_PER_FT = 304.8
 EPS = 1e-6
+PREVIEW_BUDGET_S = 0.75
+PLAN_BUDGET_S = 3.0
+ACTION_BUDGET_S = 25.0
+MAX_OBSTACLES = 64
+MAX_ROUTE_SEGMENTS = 64
+MAX_SEARCH_RECORDS = 30000
+
+
+class WorkStopped(Exception):
+    """Stops all nested attempts; deliberately not a PlanError that retries may swallow."""
+
+    def __init__(self, message, cancelled=False):
+        Exception.__init__(self, message)
+        self.cancelled = cancelled
+
+
+class WorkBudget(object):
+    """A deadline plus work counters. Children share the parent's deadline and Cancel but count
+    their own work, so one variant or trial build cannot starve the rest of the search."""
+
+    LIMITS = {"searches": 160, "states": 60000, "moves": 750000,
+              "collision_tests": 5000000, "geometry_objects": 512,
+              "solids": 128, "faces": 10000, "booleans": 128, "trials": 9,
+              "protected_ids": 50000}
+
+    def __init__(self, seconds=ACTION_BUDGET_S, clock=None, poll=None):
+        self.clock = clock or getattr(time, "monotonic", time.time)
+        self.started = self.clock()
+        self.deadline = self.started + seconds
+        self.poll = poll
+        self.counts = {}
+        self.next_poll = self.started
+
+    def check(self, kind=None, amount=1):
+        if kind:
+            count = self.counts.get(kind, 0) + amount
+            self.counts[kind] = count
+            if count > self.LIMITS[kind]:
+                raise WorkStopped("Resource limit reached ({}). Select fewer obstacles or closer tray ends."
+                                  .format(kind))
+        now = self.clock()
+        if now >= self.next_poll:
+            self.next_poll = now + 0.1
+            if self.poll and self.poll(now - self.started):
+                raise WorkStopped("Cancelled. No route changes were kept.", cancelled=True)
+        if now >= self.deadline:
+            raise WorkStopped("Time limit reached. Select fewer obstacles or closer tray ends, then retry.")
+
+    def child(self, seconds):
+        child = WorkBudget(seconds, clock=self.clock, poll=lambda elapsed: self.check())
+        child.deadline = min(child.deadline, self.deadline)
+        child.LIMITS = self.LIMITS
+        return child
+
+
+def checkpoint(params, kind=None, amount=1):
+    budget = params.get("_budget")
+    if budget is not None:
+        budget.check(kind, amount)
 
 MODE_DETOUR = "detour"
 MODE_BRIDGE = "bridge"
@@ -50,6 +110,9 @@ TEE_AUTO_REACH_MM = 20000.0
 TEE_SLIDE_MM = (250, 500, 1000, 2000, 3000)
 # A detour that runs into a connected tray end may re-route this many straights of the connected run.
 MAX_RUN_REACH = 7
+# Bridge cut-back past fittings: how many straights back along a run, and the largest typed cut-back.
+MAX_CUTBACK_STRAIGHTS = 2
+MAX_CUT_BACK_MM = 100000.0
 # Gap kept between a new cut and the obstacle envelope (mm).
 CUT_MARGIN_MM = 10.0
 
@@ -730,7 +793,9 @@ def _fitting_problems(plan):
     if not plan or not plan.get("ok"):
         return None
     count = sum(1 for w in plan.get("warnings") or () if any(h in w for h in FITTING_PROBLEM_HINTS))
-    if any(t > EPS for t in plan.get("trims") or ()):
+    # The user's own cut-backs are not a compromise; only the automatic pull-back on top of them is.
+    user = plan.get("user_trims") or (0.0, 0.0)
+    if any(t - u > EPS for t, u in zip(plan.get("trims") or (), user)):
         count += 1
     return count
 
@@ -758,6 +823,7 @@ def plan_with_fittings(planner, params):
     route stays at the clearance set. The chosen option is recorded in plan["fitting_option"] so the
     build sets it on every elbow.
     """
+    checkpoint(params)
     base = planner(params)
     rank = _plan_rank(base)
     if rank is not None and rank[0] == 0:
@@ -766,6 +832,7 @@ def plan_with_fittings(planner, params):
     best, best_rank, best_option = base, rank, None
 
     def attempt(angle, option):
+        checkpoint(params)
         q = dict(params, angle=angle)
         if option is not None:
             q["takeup"] = adjusted_takeup(params["takeup"], option)
@@ -775,25 +842,30 @@ def plan_with_fittings(planner, params):
             return plan, found
         return None, found
 
-    for option in options[1:]:
-        plan, found = attempt(params["angle"], option)
-        if plan is not None:
-            best, best_rank, best_option = plan, found, option
-        if found is not None and found[0] == 0:
-            break
-    if params.get("shallower_bends") and (best_rank is None or best_rank[0] > 0) and (
-            _offset_increased(base) or _offset_increased(best)):
-        done = False
-        for angle in [a for a in usable_angles(params, ANGLES) if a < params["angle"]]:
-            for option in options:
-                plan, found = attempt(angle, option)
-                if plan is not None:
-                    best, best_rank, best_option = plan, found, option
-                if found is not None and found[0] == 0:
-                    done = True
-                    break
-            if done:
+    try:
+        for option in options[1:]:
+            plan, found = attempt(params["angle"], option)
+            if plan is not None:
+                best, best_rank, best_option = plan, found, option
+            if found is not None and found[0] == 0:
                 break
+        if params.get("shallower_bends") and (best_rank is None or best_rank[0] > 0) and (
+                _offset_increased(base) or _offset_increased(best)):
+            done = False
+            for angle in [a for a in usable_angles(params, ANGLES) if a < params["angle"]]:
+                for option in options:
+                    plan, found = attempt(angle, option)
+                    if plan is not None:
+                        best, best_rank, best_option = plan, found, option
+                    if found is not None and found[0] == 0:
+                        done = True
+                        break
+                if done:
+                    break
+    except WorkStopped as ex:
+        if ex.cancelled or best_rank is None:
+            raise
+        best["warnings"].append("Fitting optimisation stopped at its resource limit; using the best route found.")
     if best is base:
         return base
     if best.get("angle") is not None and best["angle"] != params["angle"]:
@@ -839,6 +911,7 @@ def _vertical_params(params, direction):
 
 
 def plan_detour(tray, obstacles, cut_points, params):
+    checkpoint(params)
     raw = params
     params = _planning_params(params)
     plan = _plan_detour(tray, obstacles, cut_points, params)
@@ -869,6 +942,7 @@ def _plan_detour(tray, obstacles, cut_points, params):
     tray: {"start", "end", "width", "height"}; obstacles: list of lists of world segments/polygons;
     cut_points: [] or two world points picked on the tray; params: see params_in_feet().
     """
+    checkpoint(params)
     if params.get("individual_obstacles") and obstacles and not cut_points:
         return _plan_individual_detour(tray, obstacles, params)
     plan = _new_plan(MODE_DETOUR)
@@ -979,6 +1053,7 @@ def _plan_run_reroute(tray, obstacles, params, side):
         tol = mm_to_ft(SIZE_TOL_MM)
         removed, straights, last_error = [], 0, None
         for item in items:
+            checkpoint(params)
             if item.get("kind") != "tray":
                 removed.append(item)
                 continue
@@ -1031,6 +1106,7 @@ def _plan_individual_detour(tray, obstacles, params):
         single = dict(params, individual_obstacles=False)
         groups = []
         for obstacle in obstacles:
+            checkpoint(params)
             ext = obstacle_extents(_local_obstacles(frame, [obstacle]), tray["width"] / 2,
                                    tray["height"] / 2, params["clearance"])
             if ext["clash"] and ext["clash"]["s"][1] >= 0 and ext["clash"]["s"][0] <= run:
@@ -1039,6 +1115,7 @@ def _plan_individual_detour(tray, obstacles, params):
             raise PlanError("No selected obstacle clashes with this tray.")
         merged = False
         while True:
+            checkpoint(params)
             routes = [(plan_detour(tray, group, [], single), group) for group in groups]
             for route, _ in routes:
                 if not route["ok"]:
@@ -1120,10 +1197,12 @@ def route_is_clear(points, boxes):
     return True
 
 
-def segment_is_clear(a, b, boxes):
+def segment_is_clear(a, b, boxes, budget=None):
     """route_is_clear for one straight, unrolled for speed (it runs for every search edge)."""
     ax, ay, az = a
     dx, dy, dz = b[0] - ax, b[1] - ay, b[2] - az
+    if budget is not None:
+        budget.check("collision_tests", len(boxes))
     for (xlo, xhi), (ylo, yhi), (zlo, zhi) in boxes:
         t0, t1 = 0.0, 1.0
         blocked = True
@@ -1154,6 +1233,8 @@ def _orthogonal_bridge(plan, tray_a, tray_b, end_a, end_b, obstacles, params, ma
 
     ``max_cost`` (ft, optional) gives up once every remaining route would be longer than that.
     """
+    checkpoint(params, "searches")
+    budget = params.get("_budget")
     if params["direction"] == STRAIGHT:
         raise PlanError("Straight join needs aligned ends at the same elevation. Choose Auto for a spatial bridge.")
     frame, _ = horizontal_frame(tray_a["start"], tray_a["end"])
@@ -1325,6 +1406,7 @@ def _orthogonal_bridge(plan, tray_a, tray_b, end_a, end_b, obstacles, params, ma
     visited = 0
     edges = 0
     while queue:
+        checkpoint(params, "states")
         estimate, cost, state = heapq.heappop(queue)
         if max_cost is not None and estimate > max_cost:
             break
@@ -1337,7 +1419,9 @@ def _orthogonal_bridge(plan, tray_a, tray_b, end_a, end_b, obstacles, params, ma
         visited += 1
         if visited > 10000:
             raise PlanError("Bridge search limit reached. Reduce obstacles or increase available space.")
-        for axis, sign, q, joint, slope, seg_len in moves(state):
+        next_moves = moves(state)
+        checkpoint(params, "moves", len(next_moves))
+        for axis, sign, q, joint, slope, seg_len in next_moves:
             if q == start:
                 continue
             arriving = q == target
@@ -1372,8 +1456,10 @@ def _orthogonal_bridge(plan, tray_a, tray_b, end_a, end_b, obstacles, params, ma
             if next_cost + EPS >= costs.get(next_state, infinity):
                 continue
             if not segment_is_clear(p, q, slope_clear[horizontal_axis, slope] if axis == 3 else
-                                    arrival_clear if arriving else clear_boxes):
+                                    arrival_clear if arriving else clear_boxes, budget):
                 continue
+            if len(costs) >= MAX_SEARCH_RECORDS or len(queue) >= MAX_SEARCH_RECORDS:
+                raise PlanError("Bridge memory limit reached. Select fewer obstacles or closer tray ends.")
             costs[next_state] = next_cost
             previous[next_state] = state
             heapq.heappush(queue, (next_cost + heuristic(q), next_cost, next_state))
@@ -1479,7 +1565,14 @@ def _spatial_bridge(tray_a, tray_b, end_a, end_b, obstacles, params, tee_targets
         # can stop as soon as they cannot beat the best route found so far.
         limit = cap if best is None else min(cap, best_score - trim_a - trim_b)
         try:
+            checkpoint(params)
             plan = _orthogonal_bridge(_new_plan(MODE_BRIDGE), a, b, ea, eb, obstacles, params, limit)
+        except WorkStopped as ex:
+            if ex.cancelled or best is None:
+                raise
+            best["warnings"].append("Bridge optimisation stopped at its resource limit; using the best clear "
+                                    "route found. A shorter route may exist.")
+            break
         except PlanError:
             continue
         score = plan["search_cost"] + trim_a + trim_b
@@ -1491,6 +1584,7 @@ def _spatial_bridge(tray_a, tray_b, end_a, end_b, obstacles, params, tee_targets
     if best is None:
         error = None
         for target in targets:
+            checkpoint(params)
             try:
                 best = _orthogonal_bridge(_new_plan(MODE_BRIDGE), tray_a, tray_b, end_a, target, obstacles, params)
             except PlanError as ex:
@@ -1671,80 +1765,323 @@ def _angle_free(plan, spatial):
     return result
 
 
+INLINE_CLASH = "inline clash"
+
+
+def _user_cut(tray, end, cut, params, name):
+    """tray/end with the free end cut back ``cut`` (ft) as the user asked; refuses to eat the whole tray."""
+    if cut <= EPS:
+        return tray, end
+    user_min = max(params["min_straight"], mm_to_ft(2))
+    most = distance(tray["start"], tray["end"]) - user_min - 2 * max(joint_takeup(params, a) for a in ANGLES)
+    if cut > most + EPS:
+        raise PlanError(u"Cut back {} on the {} tray leaves too little of it for a fitting and the minimum "
+                        u"straight (at most {} possible).".format(fmt_mm(cut), name, fmt_mm(max(most, 0.0))))
+    return _trimmed(tray, end, cut)
+
+
+def _with_cuts(plan, originals, cuts):
+    """Record where the model's tray ends really are and how much of each end the user cut back.
+
+    ``plan["trims"]`` becomes the total pull-back per tray (user + automatic) and ``original_ends``
+    the untouched model ends, so the build moves each free end from where it is now.
+    """
+    auto = plan.get("trims") or (0.0, 0.0)
+    plan["user_trims"] = tuple(cuts)
+    plan["trims"] = tuple(a + c for a, c in zip(auto, cuts))
+    ends = list(plan.get("original_ends") or (None, None))
+    for index, original in enumerate(originals):
+        if original is not None:
+            ends[index] = original
+    plan["original_ends"] = tuple(ends)
+    return plan
+
+
+def _inline_bridge(tray_a, tray_b, end_a, end_b, obstacles, params):
+    """Bridge two aligned trays at the plan's angle.
+
+    None when the ends do not line up (a spatial bridge, whatever the angle); INLINE_CLASH when the
+    in-line route at this angle hits an obstacle.
+    """
+    plan = _new_plan(MODE_BRIDGE)
+    a, b = end_a["point"], end_b["point"]
+    delta = sub(b, a)
+    horizontal_gap = math.sqrt(delta[0] ** 2 + delta[1] ** 2)
+    if horizontal_gap < EPS or abs(delta[2]) > mm_to_ft(MAX_BRIDGE_LATERAL_MM):
+        return None
+    frame, gap = horizontal_frame(a, b, "gap between the tray ends")
+    lateral = mm_to_ft(MAX_BRIDGE_LATERAL_MM)
+    for tray in (tray_a, tray_b):
+        axis = normalize(sub(tray["end"], tray["start"]))
+        sin_mis = abs(axis[0] * frame.u[1] - axis[1] * frame.u[0])
+        off_line = [frame.to_local(tray[k]) for k in ("start", "end")]
+        if abs(axis[2]) > 0.01 or sin_mis > math.sin(math.radians(MAX_BRIDGE_MISALIGN_DEG)) or \
+                any(abs(q[1]) > lateral or abs(q[2]) > lateral for q in off_line):
+            return None
+    plan.update({"frame": frame, "length": gap, "width": tray_a["width"], "height": tray_a["height"],
+                 "ends": (end_a, end_b)})
+    if gap < params["min_straight"] - EPS:
+        raise PlanError(u"The gap ({}) is shorter than the minimum straight.".format(fmt_mm(gap)))
+    half_w, half_h = tray_a["width"] / 2.0, tray_a["height"] / 2.0
+
+    ext = None
+    if obstacles:
+        ext = obstacle_extents(_local_obstacles(frame, obstacles), half_w, half_h, params["clearance"])
+        plan["obstacle_boxes"] = _obstacle_boxes(ext, params["clearance"])
+    if ext is None and params["direction"] == AUTO:
+        direction, offset = STRAIGHT, 0.0
+    else:
+        direction, offset = _resolve_direction_and_offset(plan, ext, params, half_w, half_h)
+    params = _vertical_params(params, direction)
+    if direction == STRAIGHT:
+        result = _finish(plan, frame, 0.0, gap, None, STRAIGHT, 0.0, params, None)
+        if not route_is_clear(result["local_points"], local_obstacle_bounds(
+                frame, obstacles, half_w, half_h, params["clearance"])):
+            raise PlanError("Straight join clashes with a selected obstacle. Choose Auto or an avoidance direction.")
+        return result
+    run = transition_run(offset, params["angle"])
+    if ext is not None:
+        span = obstacle_span(ext, direction, params["clearance"])
+    else:
+        span = (run, gap - run)
+    result = _finish(plan, frame, 0.0, gap, span, direction, offset, params, None)
+    accepted_clash = any("will still clash" in w for w in result["warnings"])
+    if not accepted_clash and not route_is_clear(result["local_points"], local_obstacle_bounds(
+            frame, obstacles, half_w, half_h, params["clearance"])):
+        return INLINE_CLASH
+    return result
+
+
+def _trim_pairs(tray_a, tray_b, params, fixed_b=False):
+    """Automatic (trim_a, trim_b) pull-backs (ft), cheapest first, within the existing limits."""
+    user_min = max(params["min_straight"], mm_to_ft(2))
+    keep = user_min + 2 * max(joint_takeup(params, a) for a in ANGLES)
+    limits = []
+    for tray in (tray_a, tray_b):
+        total = distance(tray["start"], tray["end"])
+        limits.append(min(total / 2, total - keep))
+    if fixed_b:
+        limits[1] = 0.0
+    trims = [(0.0, 0.0)]
+    for both in (False, True):
+        for step in TRIM_STEPS_MM:
+            t = mm_to_ft(step)
+            trims.extend(c for c in (((t, t),) if both else ((t, 0.0), (0.0, t)))
+                         if c[0] <= limits[0] + EPS and c[1] <= limits[1] + EPS)
+    return trims
+
+
+def _inline_with_trims(tray_a, tray_b, end_a, end_b, obstacles, params):
+    """In-line bridge with the free ends pulled back until the fittings fit; None if no pull-back helps."""
+    for trim_a, trim_b in sorted(_trim_pairs(tray_a, tray_b, params)[1:], key=lambda t: (t[0] + t[1], t)):
+        checkpoint(params)
+        a, ea = _trimmed(tray_a, end_a, trim_a)
+        b, eb = _trimmed(tray_b, end_b, trim_b)
+        try:
+            result = _inline_bridge(a, b, ea, eb, obstacles, params)
+        except PlanError:
+            continue
+        if isinstance(result, dict):
+            result["trims"] = (trim_a, trim_b)
+            result["original_ends"] = (end_a["point"], end_b["point"])
+            result["summary"] = summary_lines(result)
+            return result
+    return None
+
+
+def _bridge_between(plan, tray_a, tray_b, end_a, end_b, obstacles, params, raw):
+    """In-line route if the ends line up (pulling ends back if the fittings need room), else spatial."""
+    try:
+        result = _inline_bridge(tray_a, tray_b, end_a, end_b, obstacles, params)
+    except PlanError as ex:
+        result = _inline_with_trims(tray_a, tray_b, end_a, end_b, obstacles, params)
+        if result is not None:
+            return result
+        # Not flagged angle-free: another bend angle may still fit in-line.
+        try:
+            return _spatial_bridge(tray_a, tray_b, end_a, end_b, obstacles, raw)
+        except PlanError:
+            raise ex
+    if result is None:
+        return _angle_free(plan, lambda: _spatial_bridge(tray_a, tray_b, end_a, end_b, obstacles, raw))
+    if result is INLINE_CLASH:
+        return _spatial_bridge(tray_a, tray_b, end_a, end_b, obstacles, raw)
+    return result
+
+
+def _plan_bridge_ends(plan, tray_a, tray_b, obstacles, raw, cuts=(0.0, 0.0)):
+    """Bridge (or tee) from the two trays' free ends, after the user's cut-backs ``cuts`` (ft)."""
+    params = _planning_params(raw)
+    tol = mm_to_ft(SIZE_TOL_MM)
+    request = tee_request(tray_a, tray_b)
+    if request is not None:
+        plan["angle_free"] = True
+        index = 0 if request["branch"] is tray_a else 1
+        original = request["end"]["point"]
+        branch, end = _user_cut(request["branch"], request["end"], cuts[index], params,
+                                (u"first", u"second")[index])
+        tee_plan = _tee_bridge(dict(request, branch=branch, end=end), obstacles, raw)
+        tee_plan["angle_free"] = True
+        tee_plan["tee"]["swapped"] = index == 1
+        if cuts[index] > EPS:
+            _with_cuts(tee_plan, (original, None), (cuts[index], 0.0))
+        if cuts[1 - index] > EPS:
+            tee_plan["warnings"].append(u"The cut-back typed for the main tray is ignored: the branch tees "
+                                        u"into its side.")
+        if abs(tray_a["width"] - tray_b["width"]) > tol or abs(tray_a["height"] - tray_b["height"]) > tol:
+            tee_plan["warnings"].append(u"The trays are different sizes: Revit places the tee from the main "
+                                        u"tray's routing preferences; check that it supports the branch size.")
+        tee_plan["summary"] = summary_lines(tee_plan)
+        return tee_plan
+    if abs(tray_a["width"] - tray_b["width"]) > tol or abs(tray_a["height"] - tray_b["height"]) > tol:
+        raise PlanError(u"The trays are different sizes ({} x {} and {} x {}); only equal sizes can be joined."
+                        .format(fmt_mm(tray_a["width"]), fmt_mm(tray_a["height"]),
+                                fmt_mm(tray_b["width"]), fmt_mm(tray_b["height"])))
+    end_a, end_b = bridge_ends(tray_a, tray_b)
+    a, ea = _user_cut(tray_a, end_a, cuts[0], params, u"first")
+    b, eb = _user_cut(tray_b, end_b, cuts[1], params, u"second")
+    result = _bridge_between(plan, a, b, ea, eb, obstacles, params, raw)
+    if any(c > EPS for c in cuts):
+        _with_cuts(result, (end_a["point"], end_b["point"]), cuts)
+        result["summary"] = summary_lines(result)
+    return result
+
+
+def _run_replacements(tray, params, depth=MAX_CUTBACK_STRAIGHTS):
+    """[(replacement tray dict, removed items)]: the next straights back along the tray's connected run.
+
+    The tray itself and every fitting/straight between it and the replacement would be deleted; the
+    replacement's end that faced them becomes its free end. Only equal-size horizontal straights.
+    """
+    result = []
+    tol = mm_to_ft(SIZE_TOL_MM)
+    for run in (tray.get("runs") or {}).values():
+        removed = [{"kind": "tray", "id": tray.get("id"), "id_value": tray.get("id_value"),
+                    "label": tray.get("label", u"the picked tray"), "start": tray["start"], "end": tray["end"]}]
+        for item in (run or {}).get("items") or ():
+            if len(result) >= depth:
+                break
+            if item.get("kind") != "tray":
+                removed.append(item)
+                continue
+            near = item["near"]
+            far = item["end"] if distance(item["start"], near) < distance(item["end"], near) else item["start"]
+            if abs(item["width"] - tray["width"]) > tol or abs(item["height"] - tray["height"]) > tol or \
+                    abs(far[2] - near[2]) > mm_to_ft(MAX_LEVEL_DIFF_MM):
+                break
+            ends = [dict(e, connected=False) if distance(e["point"], near) < mm_to_ft(1) else e
+                    for e in item.get("ends") or ()]
+            replacement = dict(item, ends=ends)
+            replacement.pop("pick_point", None)
+            result.append((replacement, list(removed)))
+            removed.append(item)
+    return result
+
+
+def _plan_cutback(plan, tray_a, tray_b, obstacles, raw, cuts):
+    """Bridge after cutting one or both trays back past their fittings into the connected run.
+
+    Tries the fewest deletions first: one side, then the other, then both; the first route that fits
+    wins. Only free-end trays (never a tee's main tray) are cut back.
+    """
+    request = tee_request(tray_a, tray_b)
+    sides = [0, 1] if request is None else [0 if request["branch"] is tray_a else 1]
+    options = [[], []]
+    for index in sides:
+        options[index] = _run_replacements((tray_a, tray_b)[index], raw)
+    attempts = []
+    for depth in range(MAX_CUTBACK_STRAIGHTS):
+        for index in sides:
+            if depth < len(options[index]):
+                attempts.append({index: options[index][depth]})
+        if depth == 0 and len(sides) == 2 and options[0] and options[1]:
+            attempts.append({0: options[0][0], 1: options[1][0]})
+    error = None
+    for attempt in attempts:
+        checkpoint(params=raw)
+        trays = [attempt[i][0] if i in attempt else t for i, t in enumerate((tray_a, tray_b))]
+        side_cuts = tuple(0.0 if i in attempt else c for i, c in enumerate(cuts))
+        try:
+            result = _plan_bridge_ends(_new_plan(MODE_BRIDGE), trays[0], trays[1], obstacles, raw, side_cuts)
+        except PlanError as ex:
+            error = error or ex
+            continue
+        result["cutback"] = [{"side": i, "tray": {"id": trays[i].get("id"), "id_value": trays[i].get("id_value"),
+                                                  "label": trays[i].get("label")},
+                              "near": trays[i]["near"], "removed": attempt[i][1]} for i in sorted(attempt)]
+        removed = [item for entry in result["cutback"] for item in entry["removed"]]
+        result["warnings"].append(
+            u"A tray is too short for the fittings: the route cuts back past the fittings and DELETES {} "
+            u"existing element(s): {}. Apply asks before deleting anything.".format(
+                len(removed), u", ".join(to_text(item.get("label", u"element")) for item in removed)))
+        result["summary"] = summary_lines(result)
+        return result
+    return error
+
+
 def plan_bridge(tray_a, tray_b, obstacles, params):
-    """Plan a new run that joins the facing free ends of two in-line trays around an obstacle."""
-    raw = params
-    params = _planning_params(params)
+    """Plan a new run that joins the facing free ends of two trays around an obstacle.
+
+    ``params["bridge_cuts"]`` (ft, per tray) cuts the free ends back first; automatic pull-backs add
+    to them. With ``params["cut_past_fittings"]`` a tray too short for its fittings may be replaced by
+    the next straight of its connected run (deleting the short piece and the fitting).
+    """
+    checkpoint(params)
     plan = _new_plan(MODE_BRIDGE)
     try:
         if tray_a.get("id_value") is not None and tray_a.get("id_value") == tray_b.get("id_value"):
             raise PlanError("Pick two different tray segments.")
-        tol = mm_to_ft(SIZE_TOL_MM)
-        request = tee_request(tray_a, tray_b)
-        if request is not None:
-            plan["angle_free"] = True
-            tee_plan = _tee_bridge(request, obstacles, raw)
-            tee_plan["angle_free"] = True
-            tee_plan["tee"]["swapped"] = request["branch"] is tray_b
-            if abs(tray_a["width"] - tray_b["width"]) > tol or abs(tray_a["height"] - tray_b["height"]) > tol:
-                tee_plan["warnings"].append(u"The trays are different sizes: Revit places the tee from the main "
-                                            u"tray's routing preferences; check that it supports the branch size.")
-            return tee_plan
-        if abs(tray_a["width"] - tray_b["width"]) > tol or abs(tray_a["height"] - tray_b["height"]) > tol:
-            raise PlanError(u"The trays are different sizes ({} x {} and {} x {}); only equal sizes can be joined."
-                            .format(fmt_mm(tray_a["width"]), fmt_mm(tray_a["height"]),
-                                    fmt_mm(tray_b["width"]), fmt_mm(tray_b["height"])))
-        end_a, end_b = bridge_ends(tray_a, tray_b)
-        a, b = end_a["point"], end_b["point"]
-        delta = sub(b, a)
-        horizontal_gap = math.sqrt(delta[0] ** 2 + delta[1] ** 2)
-        if horizontal_gap < EPS or abs(delta[2]) > mm_to_ft(MAX_BRIDGE_LATERAL_MM):
-            return _angle_free(plan, lambda: _spatial_bridge(tray_a, tray_b, end_a, end_b, obstacles, raw))
-        frame, gap = horizontal_frame(a, b, "gap between the tray ends")
-        lateral = mm_to_ft(MAX_BRIDGE_LATERAL_MM)
-        for tray in (tray_a, tray_b):
-            axis = normalize(sub(tray["end"], tray["start"]))
-            sin_mis = abs(axis[0] * frame.u[1] - axis[1] * frame.u[0])
-            off_line = [frame.to_local(tray[k]) for k in ("start", "end")]
-            if abs(axis[2]) > 0.01 or sin_mis > math.sin(math.radians(MAX_BRIDGE_MISALIGN_DEG)) or \
-                    any(abs(q[1]) > lateral or abs(q[2]) > lateral for q in off_line):
-                return _angle_free(plan, lambda: _spatial_bridge(tray_a, tray_b, end_a, end_b, obstacles, raw))
-        plan.update({"frame": frame, "length": gap, "width": tray_a["width"], "height": tray_a["height"],
-                     "ends": (end_a, end_b)})
-        if gap < params["min_straight"] - EPS:
-            raise PlanError(u"The gap ({}) is shorter than the minimum straight.".format(fmt_mm(gap)))
-        half_w, half_h = tray_a["width"] / 2.0, tray_a["height"] / 2.0
-
-        ext = None
-        if obstacles:
-            ext = obstacle_extents(_local_obstacles(frame, obstacles), half_w, half_h, params["clearance"])
-            plan["obstacle_boxes"] = _obstacle_boxes(ext, params["clearance"])
-        if ext is None and params["direction"] == AUTO:
-            direction, offset = STRAIGHT, 0.0
-        else:
-            direction, offset = _resolve_direction_and_offset(plan, ext, params, half_w, half_h)
-        params = _vertical_params(params, direction)
-        if direction == STRAIGHT:
-            result = _finish(plan, frame, 0.0, gap, None, STRAIGHT, 0.0, params, None)
-            if not route_is_clear(result["local_points"], local_obstacle_bounds(
-                    frame, obstacles, half_w, half_h, params["clearance"])):
-                raise PlanError("Straight join clashes with a selected obstacle. Choose Auto or an avoidance direction.")
+        cuts = tuple(params.get("bridge_cuts") or (0.0, 0.0))
+        try:
+            return _plan_bridge_ends(plan, tray_a, tray_b, obstacles, params, cuts)
+        except PlanError as ex:
+            first = ex
+        if not any(t.get("runs") for t in (tray_a, tray_b)):
+            raise first
+        if not params.get("cut_past_fittings"):
+            raise PlanError(to_text(first) + u" If a tray is too short for its fittings, tick 'Allow cutting "
+                            u"back past fittings' to preview a route into the connected run (it deletes the short "
+                            u"piece and its fitting; Apply asks first).")
+        result = _plan_cutback(plan, tray_a, tray_b, obstacles, params, cuts)
+        if isinstance(result, dict):
             return result
-        run = transition_run(offset, params["angle"])
-        if ext is not None:
-            span = obstacle_span(ext, direction, params["clearance"])
-        else:
-            span = (run, gap - run)
-        result = _finish(plan, frame, 0.0, gap, span, direction, offset, params, None)
-        accepted_clash = any("will still clash" in w for w in result["warnings"])
-        if not accepted_clash and not route_is_clear(result["local_points"], local_obstacle_bounds(
-                frame, obstacles, half_w, half_h, params["clearance"])):
-            return _spatial_bridge(tray_a, tray_b, end_a, end_b, obstacles, raw)
-        return result
+        raise PlanError(to_text(first) + u" Cutting back past the fittings did not help either{}.".format(
+            u" ({})".format(to_text(result)) if result is not None else u" (no equal-size straight in the run)"))
     except PlanError as ex:
         plan["ok"] = False
         plan["error"] = to_text(ex)
         return plan
+
+
+def bridge_cut_ends(tray_a, tray_b):
+    """[point or None, point or None]: the free end each tray's cut-back applies to (None: tee main)."""
+    request = tee_request(tray_a, tray_b)
+    if request is not None:
+        ends = [None, None]
+        ends[0 if request["branch"] is tray_a else 1] = request["end"]["point"]
+        return ends
+    end_a, end_b = bridge_ends(tray_a, tray_b)
+    return [end_a["point"], end_b["point"]]
+
+
+def cut_back_distance(tray, end_point, pick):
+    """Distance (ft) along the tray from its free end to a point picked on it."""
+    other = tray["end"] if distance(tray["start"], end_point) < distance(tray["end"], end_point) else tray["start"]
+    return max(0.0, dot(sub(pick, end_point), normalize(sub(other, end_point))))
+
+
+def parse_cut_back(text, name):
+    """Cut back (ft) from a text box in mm; blank means none."""
+    text = to_text(text).strip().replace(u",", u".")
+    if not text:
+        return 0.0
+    try:
+        value = float(text)
+    except ValueError:
+        raise PlanError(u"Cut back {} must be a distance in mm.".format(name))
+    if math.isnan(value) or math.isinf(value) or value < 0 or value > MAX_CUT_BACK_MM:
+        raise PlanError(u"Cut back {} must be between 0 and {:.0f} mm.".format(name, MAX_CUT_BACK_MM))
+    return mm_to_ft(value)
 
 
 def route_counts(plan):
@@ -1763,6 +2100,27 @@ def route_counts(plan):
     return new_trays, fittings, route_len, straight
 
 
+def _bridge_cut_lines(plan):
+    """Summary lines for a bridge's cut-backs: the user's, the automatic extra, and deletions."""
+    lines = []
+    trims = plan.get("trims") or (0.0, 0.0)
+    user = plan.get("user_trims") or (0.0, 0.0)
+    names = (u"first", u"second")
+    if any(u > EPS for u in user):
+        lines.append(u"Your cut-back: {}".format(u", ".join(
+            u"{} tray {}".format(n, fmt_mm(u)) for n, u in zip(names, user) if u > EPS)))
+    extra = [t - u for t, u in zip(trims, user)]
+    if any(e > EPS for e in extra):
+        lines.append(u"Tray ends pulled back {}to make room for the fittings: {}".format(
+            u"further " if any(u > EPS for u in user) else u"", u", ".join(
+                u"{} tray {}".format(n, fmt_mm(e)) for n, e in zip(names, extra) if e > EPS)))
+    for entry in plan.get("cutback") or ():
+        lines.append(u"Cut back past the fittings on the {} tray: joins {}, deletes {}".format(
+            names[entry["side"]], entry["tray"].get("label") or u"the next straight", u", ".join(
+                to_text(item.get("label", u"element")) for item in entry["removed"])))
+    return lines
+
+
 def summary_lines(plan):
     lines = []
     direction = plan.get("direction")
@@ -1778,10 +2136,6 @@ def summary_lines(plan):
             if plan.get("slope_angles") else u"",
             u", {} sideways steps".format(u"/".join(u"{}{}".format(a, DEG) for a in plan["jog_angles"]))
             if plan.get("jog_angles") else u""))
-        trims = plan.get("trims") or ()
-        if any(t > EPS for t in trims):
-            lines.append(u"Tray ends pulled back to make room for the fittings: {}".format(u", ".join(
-                u"{} tray {}".format(name, fmt_mm(t)) for name, t in zip((u"first", u"second"), trims) if t > EPS)))
         if plan.get("tee"):
             lines.append(u"Tee into the side of {} at {} from its start".format(
                 plan["tee"].get("main_label") or u"the main tray", fmt_mm(plan["tee"]["s"])))
@@ -1803,6 +2157,8 @@ def summary_lines(plan):
         gap = achieved_clearance(plan)
         if gap is not None:
             lines.append(u"Gap to obstacle: {} (Clearance set {})".format(fmt_mm(gap), fmt_mm(plan["clearance"])))
+    if plan.get("mode") == MODE_BRIDGE:
+        lines.extend(_bridge_cut_lines(plan))
     if plan.get("cut"):
         lines.append(u"Cuts at {} and {} from the tray start".format(fmt_mm(plan["cut"][0]), fmt_mm(plan["cut"][1])))
     open_ends = plan.get("open_ends") or (False, False)
@@ -1964,6 +2320,8 @@ def option_score(plan):
     reroute = plan.get("run_reroute")
     if reroute:
         cost += costs["reroute"] + costs["removed"] * len(reroute.get("removed") or ())
+    for entry in plan.get("cutback") or ():
+        cost += costs["reroute"] + costs["removed"] * len(entry["removed"])
     if any(a not in STANDARD_ANGLES for a in plan_angles(plan)):
         cost += costs["odd_angle"]
     return cost
@@ -2023,6 +2381,9 @@ def option_label(plan, relaxed=u""):
     trims = [t for t in plan.get("trims") or () if t > EPS]
     if trims:
         parts.append(u"end pulled back {}".format(fmt_mm(max(trims))))
+    removed = sum(len(entry["removed"]) for entry in plan.get("cutback") or ())
+    if removed:
+        parts.append(u"CUT BACK: deletes {} element(s)".format(removed))
     option = plan.get("fitting_option") or {}
     if option.get("radius"):
         parts.append(u"R{} elbows".format(fmt_mm(option["radius"]).replace(u" mm", u"")))
@@ -2054,6 +2415,12 @@ def evaluate_options(plan_fn, variants, clock=None, budget_s=OPTION_BUDGET_S, re
             break
         try:
             plan = plan_fn(params)
+        except WorkStopped as ex:
+            if ex.cancelled:
+                raise
+            stats["stopped"] = True
+            stats["error"] = to_text(ex)
+            break
         except PlanError as ex:
             plan = {"ok": False, "error": to_text(ex)}
         stats["planned"] += 1
@@ -2101,7 +2468,15 @@ def choose_options(candidates, verify=None, count=OPTION_COUNT, extra_trials=OPT
     for candidate in diverse_order(candidates):
         if len(chosen) >= count or len(chosen) + len(rejected) >= count + extra_trials:
             break
-        reason = verify(candidate) if verify else None
+        try:
+            reason = verify(candidate) if verify else None
+        except WorkStopped as ex:
+            if ex.cancelled:
+                raise
+            candidate["rejected"] = to_text(ex)
+            candidate["stopped"] = True
+            rejected.append(candidate)
+            break
         if reason:
             candidate["rejected"] = reason
             rejected.append(candidate)
@@ -2122,6 +2497,27 @@ def preview_view(plan):
     if plan.get("spatial_bridge") or plan.get("mixed_routes"):
         return plan.get("preview_view", "plan")
     return "plan" if plan.get("direction") in (LEFT, RIGHT) else "elevation"
+
+
+def _bridge_cut_ghosts(plan, axis):
+    """([(cut end, original end)], [removed straight lines]) of a bridge in its local (x, axis) frame."""
+    frame = plan.get("frame")
+    if plan.get("mode") != MODE_BRIDGE or frame is None or not plan.get("local_points"):
+        return [], []
+
+    def local(point):
+        q = frame.to_local(point)
+        return (q[0], q[axis])
+
+    trimmed = []
+    originals = plan.get("original_ends") or ()
+    route_ends = (plan["local_points"][0], plan["local_points"][-1])
+    for index, (trim, original) in enumerate(zip(plan.get("trims") or (), originals)):
+        if trim > EPS and original is not None and not (index == 1 and plan.get("tee")):
+            trimmed.append(((route_ends[index][0], route_ends[index][axis]), local(original)))
+    removed = [(local(item["start"]), local(item["end"])) for entry in plan.get("cutback") or ()
+               for item in entry["removed"] if item.get("start") is not None and item.get("end") is not None]
+    return trimmed, removed
 
 
 def preview_primitives(plan, width_px, height_px, pad_px=28.0):
@@ -2154,6 +2550,9 @@ def preview_primitives(plan, width_px, height_px, pad_px=28.0):
             source_lines.append((end, stub))
         xs.extend(p[0] for line in source_lines for p in line)
         ys.extend(p[axis] for line in source_lines for p in line)
+    cut_ghosts = _bridge_cut_ghosts(plan, axis) if points else ([], [])
+    xs.extend(p[0] for line in cut_ghosts[0] + cut_ghosts[1] for p in line)
+    ys.extend(p[1] for line in cut_ghosts[0] + cut_ghosts[1] for p in line)
     if plan.get("mode") == MODE_DETOUR and not points and plan.get("length"):
         xs += [0.0, plan["length"]]
     if not xs:
@@ -2194,6 +2593,12 @@ def preview_primitives(plan, width_px, height_px, pad_px=28.0):
     else:
         gap = plan.get("length") or 0.0
         prim["stubs"] = [(px(x_lo, 0.0), px(0.0, 0.0)), (px(gap, 0.0), px(x_hi, 0.0))]
+    trimmed, removed = cut_ghosts
+    for line in trimmed + removed:
+        prim["ghost"].append((px(*line[0]), px(*line[1])))
+    for (x, y), _ in trimmed:
+        top, bottom = px(x, y + thickness * 1.2), px(x, y - thickness * 1.2)
+        prim["cuts"].append((top[0], top[1], bottom[1]))
     for b in boxes:
         c = b["clearance"]
         tl = px(b["s"][0], b["y"][1])

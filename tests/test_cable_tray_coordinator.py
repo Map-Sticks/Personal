@@ -1,6 +1,7 @@
 """Cable Tray Coordinator logic, XAML wiring and route-building tests; no Revit/WPF needed."""
 
 import importlib.util
+from contextlib import contextmanager
 import math
 import os
 from pathlib import Path
@@ -353,7 +354,10 @@ class BridgePlanTests(unittest.TestCase):
         self.assertIn("already connected", logic.plan_bridge(a, b, [], params())["error"])
         a, b = self.trays(4900, 5100)
         plan = logic.plan_bridge(a, b, [BEAM], params(direction="Over"))
-        self.assertIn("too short", plan["error"])
+        # Too short for the fittings in place: Auto pulls the free ends back instead of failing.
+        self.assertTrue(plan["ok"], plan["error"])
+        self.assertGreater(sum(plan["trims"]), 0)
+        self.assertEqual((a["end"], b["start"]), tuple(plan["original_ends"]))
 
     def test_same_tray_twice(self):
         a, _ = self.trays()
@@ -812,6 +816,66 @@ class TeeBridgeTests(unittest.TestCase):
         self.assertLessEqual(mm(plan["tee"]["s"]), 10000 - mm(along) - 100 + 1e-6)
 
 
+class BridgeCutTests(unittest.TestCase):
+    """User cut-backs, automatic in-line pull-backs and cutting back past fittings in bridge mode."""
+
+    def short_with_run(self):
+        a = tray(3500, 4000, ends_connected=(True, False))
+        a["label"] = "Short [1]"
+        straight = tray(0, 3400, ends_connected=(False, True), id_value=7)
+        straight.update(kind="tray", near=straight["end"], label="Next [7]")
+        a["runs"] = {"start": {"items": [{"kind": "fitting", "id_value": 6, "label": "Elbow [6]"}, straight],
+                               "stop": None}}
+        return a, tray(7000, 10000, z=4000, id_value=2), [box_faces(3900, 4100, -100, 100, 2900, 3100)]
+
+    def test_user_cut_moves_route_start_and_is_not_a_compromise(self):
+        a, b = tray(0, 4000), tray(6000, 10000, id_value=2)
+        q = params()
+        q["bridge_cuts"] = (ft(500), 0.0)
+        plan = logic.plan_bridge(a, b, [], q)
+        self.assertTrue(plan["ok"], plan["error"])
+        self.assertAlmostEqual(3500, mm(plan["segments"][0]["start"][0]))
+        self.assertEqual((a["end"], b["start"]), tuple(plan["original_ends"]))
+        self.assertEqual(0, logic._fitting_problems(plan))
+        self.assertIn(u"Your cut-back: first tray 500 mm", plan["summary"])
+        prim = logic.preview_primitives(plan, 600, 400)
+        self.assertEqual(1, len(prim["ghost"]))
+        self.assertEqual(1, len(prim["cuts"]))
+
+    def test_user_cut_that_eats_the_tray_is_refused(self):
+        q = params()
+        q["bridge_cuts"] = (ft(3990), 0.0)
+        plan = logic.plan_bridge(tray(0, 4000), tray(6000, 10000, id_value=2), [], q)
+        self.assertFalse(plan["ok"])
+        self.assertIn("leaves too little", plan["error"])
+
+    def test_short_tray_hints_then_cuts_back_past_its_fitting(self):
+        a, b, obstacles = self.short_with_run()
+        plan = logic.plan_bridge(a, b, obstacles, params())
+        self.assertFalse(plan["ok"])
+        self.assertIn("Allow cutting back past fittings", plan["error"])
+        q = params()
+        q["cut_past_fittings"] = True
+        plan = logic.plan_bridge(a, b, obstacles, q)
+        self.assertTrue(plan["ok"], plan["error"])
+        entry = plan["cutback"][0]
+        self.assertEqual((0, 7), (entry["side"], entry["tray"]["id_value"]))
+        self.assertEqual([1, 6], [i["id_value"] for i in entry["removed"]])
+        self.assertLessEqual(mm(plan["segments"][0]["start"][0]), 3400 + 1e-6)
+        self.assertTrue(any("DELETES 2" in w for w in plan["warnings"]))
+        self.assertIn(u"CUT BACK: deletes 2", logic.option_label(plan))
+        self.assertTrue(logic.preview_primitives(plan, 600, 400)["ghost"])
+
+    def test_cut_back_distance_and_parsing(self):
+        t = tray(0, 4000)
+        self.assertAlmostEqual(600, mm(logic.cut_back_distance(t, t["end"], (ft(3400), ft(80), ft(3000)))))
+        self.assertEqual(0.0, logic.parse_cut_back(u" ", u"A"))
+        self.assertAlmostEqual(250.5, mm(logic.parse_cut_back(u"250,5", u"A")))
+        for bad in (u"-1", u"abc", u"nan"):
+            with self.assertRaises(logic.PlanError):
+                logic.parse_cut_back(bad, u"A")
+
+
 class RunRerouteTests(unittest.TestCase):
     def run_tray(self, x0=0, x1=5200):
         t = tray(x0, x1, ends_connected=(True, True))
@@ -948,6 +1012,106 @@ class PreviewTests(unittest.TestCase):
         prim = logic.preview_primitives(plan, 600, 300)
         self.assertFalse(prim["empty"])
         self.assertEqual([], prim["route"])
+
+
+class ResourceBudgetTests(unittest.TestCase):
+    def test_deadline_and_cancel_escape_nested_planner_retries(self):
+        now = [0.0]
+        budget = logic.WorkBudget(1.0, clock=lambda: now[0])
+        p = dict(params(), _budget=budget)
+        calls = []
+
+        def planner(q):
+            calls.append(q)
+            now[0] = 2.0
+            return {"ok": False}
+
+        p["takeup"] = {90: ft(500), "bend_radius": ft(450), "bend_leg": ft(100)}
+        with self.assertRaisesRegex(logic.WorkStopped, "Time limit"):
+            logic.plan_with_fittings(planner, p)
+        self.assertEqual(1, len(calls))
+        cancelled = logic.WorkBudget(poll=lambda elapsed: True)
+        with self.assertRaises(logic.WorkStopped) as caught:
+            logic.plan_detour(tray(), [BEAM], [], dict(params(), _budget=cancelled))
+        self.assertTrue(caught.exception.cancelled)
+
+    def test_spatial_search_limits_are_shared_across_trim_and_tee_attempts(self):
+        budget = logic.WorkBudget(clock=lambda: 0.0)
+        budget.LIMITS = dict(budget.LIMITS, searches=3)
+        a, b = tray(0, 4000), tray(6000, 10000, z=4000, id_value=2)
+        ea, eb = logic.nearest_free_ends(a, b)
+
+        def blocked(plan, a, b, ea, eb, obstacles, p, max_cost=None):
+            logic.checkpoint(p, "searches")
+            raise logic.PlanError("blocked")
+
+        with patch.object(logic, "_orthogonal_bridge", side_effect=blocked) as search:
+            with self.assertRaisesRegex(logic.WorkStopped, "searches"):
+                logic._spatial_bridge(a, b, ea, eb, [], dict(params(), _budget=budget), [eb] * 5)
+        self.assertEqual(4, search.call_count)
+
+    def test_real_search_stops_on_generated_work_not_just_successful_edges(self):
+        budget = logic.WorkBudget(clock=lambda: 0.0)
+        budget.LIMITS = dict(budget.LIMITS, moves=1)
+        a, b = tray(0, 4000), tray(6000, 10000, z=4000, id_value=2)
+        with self.assertRaisesRegex(logic.WorkStopped, "moves"):
+            logic.plan_bridge(a, b, [], dict(params(), _budget=budget))
+        self.assertEqual(1, budget.counts["searches"])
+
+    def test_planning_child_budget_reserves_time_for_native_validation(self):
+        now = [0.0]
+        parent = logic.WorkBudget(25, clock=lambda: now[0])
+        parent.LIMITS = dict(parent.LIMITS, searches=1)
+        child = parent.child(3)
+        child.check("searches")
+        # Each variant counts its own work, so one heavy variant cannot starve the next.
+        parent.child(3).check("searches")
+        now[0] = 4.0
+        with self.assertRaises(logic.WorkStopped):
+            child.check()
+        parent.check()
+        self.assertNotIn("searches", parent.counts)
+
+    def test_child_budget_stops_when_parent_is_cancelled(self):
+        cancel = [False]
+        parent = logic.WorkBudget(25, clock=lambda: 0.0, poll=lambda elapsed: cancel[0])
+        child = parent.child(3)
+        child.check()
+        cancel[0] = True
+        parent.next_poll = child.next_poll = 0.0
+        with self.assertRaises(logic.WorkStopped) as caught:
+            child.check()
+        self.assertTrue(caught.exception.cancelled)
+
+    def test_bridge_keeps_clear_route_if_later_optimisation_exhausts_budget(self):
+        a, b = tray(0, 4000), tray(6000, 10000, z=4000, id_value=2)
+        ea, eb = logic.nearest_free_ends(a, b)
+        good = {"ok": True, "search_cost": 100.0, "warnings": []}
+        with patch.object(logic, "_orthogonal_bridge", side_effect=[good, logic.WorkStopped("work limit")]), \
+                patch.object(logic, "summary_lines", return_value=["bounded route"]):
+            plan = logic._spatial_bridge(a, b, ea, eb, [], params())
+        self.assertIs(good, plan)
+        self.assertTrue(any("best clear route" in warning for warning in plan["warnings"]))
+        with patch.object(logic, "_orthogonal_bridge",
+                          side_effect=[good, logic.WorkStopped("cancel", cancelled=True)]):
+            with self.assertRaises(logic.WorkStopped):
+                logic._spatial_bridge(a, b, ea, eb, [], params())
+
+    def test_option_generation_keeps_only_already_planned_candidates_at_limit(self):
+        variants = logic.option_variants(logic.MODE_DETOUR, logic.DEFAULT_PARAMS, 1)
+        good = logic.plan_detour(tray(), [BEAM], [], params(direction="Over"))
+        with patch.object(logic, "option_score", return_value=1):
+            planner = Mock(side_effect=[good, logic.WorkStopped("time limit")])
+            candidates, stats = logic.evaluate_options(planner, variants)
+        self.assertTrue(stats["stopped"])
+        self.assertEqual(1, len(candidates))
+        self.assertEqual(2, planner.call_count)
+        verify = Mock(side_effect=[None, logic.WorkStopped("native work limit")])
+        options, rejected = logic.choose_options(candidates * 3, verify)
+        self.assertEqual(1, len(options))
+        self.assertTrue(rejected[0]["stopped"])
+        with self.assertRaises(logic.WorkStopped):
+            logic.choose_options(candidates, Mock(side_effect=logic.WorkStopped("cancel", cancelled=True)))
 
 
 class RegenerateOptionsTests(unittest.TestCase):
@@ -1315,7 +1479,7 @@ class ScriptTests(unittest.TestCase):
             return result
 
         module("clr", AddReference=Mock())
-        module("System")
+        module("System", TimeSpan=Mock())
         module("System.Collections")
         module("System.Collections.Generic", List=NetList)
         module("System.Windows", Point=Mock(), Visibility=SimpleNamespace(Visible="Visible", Collapsed="Collapsed"))
@@ -1323,13 +1487,18 @@ class ScriptTests(unittest.TestCase):
         module("System.Windows.Media", Color=Mock(), DoubleCollection=Mock(), PenLineCap=Mock(),
                PenLineJoin=Mock(), PointCollection=Mock(), SolidColorBrush=Mock())
         module("System.Windows.Shapes", Line=Mock(), Polyline=Mock(), Rectangle=Mock())
-        self.forms = SimpleNamespace(WPFWindow=object, alert=Mock(), ask_for_string=Mock())
+        module("System.Windows.Threading", DispatcherTimer=Mock())
+        progress = MagicMock()
+        progress.__enter__.return_value.cancelled = False
+        self.forms = SimpleNamespace(WPFWindow=object, alert=Mock(), ask_for_string=Mock(),
+                                     ProgressBar=Mock(return_value=progress))
         self.logger = Mock()
         bip = SimpleNamespace(RBS_CABLETRAY_WIDTH_PARAM="W", RBS_CABLETRAY_HEIGHT_PARAM="H",
                               ALL_MODEL_INSTANCE_COMMENTS="C", INVALID="INVALID")
         db = SimpleNamespace(XYZ=XYZ, Line=Line, ConnectorType=SimpleNamespace(End="End", Logical="Logical"),
                              BuiltInParameter=bip, InternalDefinition=type("InternalDefinition", (), {}),
                              StorageType=SimpleNamespace(Double=1, Integer=2, String=3, ElementId=4),
+                             TransactionStatus=SimpleNamespace(Started="Started", RolledBack="RolledBack"),
                              ElementId=object)
         ui = SimpleNamespace(IExternalEventHandler=object, ExternalEvent=Mock(),
                              ExternalEventRequest=SimpleNamespace(Accepted="Accepted", Pending="Pending"))
@@ -1342,7 +1511,8 @@ class ScriptTests(unittest.TestCase):
         module("Autodesk.Revit.DB.Electrical", CableTray=FakeTray)
         module("Autodesk.Revit.UI")
         module("Autodesk.Revit.UI.Selection", ISelectionFilter=object, ObjectType=SimpleNamespace())
-        module("Autodesk.Revit.Exceptions", OperationCanceledException=type("Cancelled", (Exception,), {}))
+        module("Autodesk.Revit.Exceptions", OperationCanceledException=type("Cancelled", (Exception,), {}),
+               RegenerationFailedException=type("RegenerationFailed", (Exception,), {}))
         modules["cable_tray_logic"] = logic
         script_spec = importlib.util.spec_from_file_location("cable_tray_script", BUNDLE / "script.py")
         self.mod = importlib.util.module_from_spec(script_spec)
@@ -1362,6 +1532,8 @@ class ScriptTests(unittest.TestCase):
         w.status = []
         w.set_status = w.status.append
         w.takeup = {}
+        w.txtCutA, w.txtCutB = SimpleNamespace(Text=u""), SimpleNamespace(Text=u"")
+        w.chkCutPastFittings = SimpleNamespace(IsChecked=False)
         self.w = w
 
     def test_no_project_alerts_and_opens_nothing(self):
@@ -1648,13 +1820,16 @@ class ScriptTests(unittest.TestCase):
         self.clashes = patch.object(self.mod, "route_clashes", return_value=([], 0))
         self.clashes.start()
         self.addCleanup(self.clashes.stop)
-        ids = patch.object(self.mod, "tray_and_fitting_ids", side_effect=lambda d, _: set(
+        ids = patch.object(self.mod, "tray_and_fitting_ids", side_effect=lambda d, _, budget=None: set(
             k for k, e in d.elements.items() if isinstance(e, (FakeTray, Fitting))))
         ids.start()
         self.addCleanup(ids.stop)
         self.measure = patch.object(self.mod, "measure_takeup", return_value={})
         self.measure.start()
         self.addCleanup(self.measure.stop)
+        key = patch.object(self.mod, "takeup_key", return_value=(1, 300, 100))
+        key.start()
+        self.addCleanup(key.stop)
         self.w.update_preview, self.w.update_mode_ui = Mock(), Mock()
         app = SimpleNamespace(ActiveUIDocument=SimpleNamespace(Document=doc, Selection=Mock()),
                               Application=SimpleNamespace(DocumentChanged=EventHook()))
@@ -1713,6 +1888,40 @@ class ScriptTests(unittest.TestCase):
         with self.assertRaisesRegex(self.mod.UserError, "No unchanged"):
             self.w.do_revert(app)
 
+    def prepare_cutback(self, confirm):
+        doc, _, _, app = self.prepare_retry()
+        following = self.make_tray(doc, 0, 3400)
+        short = self.make_tray(doc, 3500, 4000)
+        elbow = Fitting(doc, "union", following.connectors[1], short.connectors[0])
+        b = FakeTray(doc, XYZ(ft(7000), 0, ft(4000)), XYZ(ft(10000), 0, ft(4000)), doc.log)
+        self.w.mode, self.w.tray = logic.MODE_BRIDGE, None
+        self.w.bridge = [self.mod.read_tray(t) for t in (short, b)]
+        self.w.obstacles = [{"segments": box_faces(3900, 4100, -100, 100, 2900, 3100), "key": (None, 3),
+                             "label": "Beam [3]"}]
+        self.w.chkCutPastFittings.IsChecked = True
+        self.w.chkElevationPreview = SimpleNamespace(IsChecked=False)
+        self.w.txtCutA.Text = u"0"
+        self.forms.alert.reset_mock()
+        self.forms.alert.side_effect = [True, confirm]
+        return doc, app, following, short, elbow, b
+
+    def test_bridge_cut_back_asks_and_refusal_changes_nothing(self):
+        doc, app, following, short, elbow, _ = self.prepare_cutback(False)
+        self.w.do_apply(app, dict(logic.DEFAULT_PARAMS))
+        self.assertIn(u"DELETES 2", self.forms.alert.call_args[0][0])
+        self.assertTrue(short.IsValidObject and elbow.IsValidObject)
+        self.assertIsNone(self.w.revert_record)
+        self.assertIn(u"Nothing was deleted", self.w.status[-1])
+
+    def test_bridge_cut_back_deletes_short_piece_and_joins_next_straight(self):
+        doc, app, following, short, elbow, b = self.prepare_cutback(True)
+        self.w.do_apply(app, dict(logic.DEFAULT_PARAMS))
+        self.assertFalse(short.IsValidObject or elbow.IsValidObject)
+        self.assertTrue(following.IsValidObject and following.connectors[1].IsConnected)
+        self.assertTrue(self.w.revert_record["undo"])
+        self.assertEqual(following.Id.Value, self.w.bridge[0]["id_value"])
+        self.assertEqual((u"", u"", False), self.w.bridge_cut_texts())
+
     def test_run_reroute_revert_posts_revit_undo_and_restores_picks(self):
         doc, source, _, app = self.prepare_retry()
         self.w.do_apply(app, dict(logic.DEFAULT_PARAMS))
@@ -1751,16 +1960,23 @@ class ScriptTests(unittest.TestCase):
     def test_route_clashes_uses_solid_intersection_volume(self):
         solids = {"tray": ["t"], "beam": ["b"], "far": ["f"]}
         bounds = {"t": [(0, 1)] * 3, "b": [(0.5, 2)] * 3, "f": [(5, 6)] * 3}
-        boolean = Mock(return_value=SimpleNamespace(Volume=0.01))
+        common = SimpleNamespace(Volume=0.01, Dispose=Mock())
+        boolean = Mock(return_value=common)
         db = self.mod.DB
         db.BooleanOperationsUtils = SimpleNamespace(ExecuteBooleanOperation=boolean)
         db.BooleanOperationsType = SimpleNamespace(Intersect="Intersect")
-        with patch.object(self.mod, "element_solids", side_effect=lambda e, tf=None: solids[e]), \
+        @contextmanager
+        def read_solids(e, transform=None, budget=None):
+            yield solids[e]
+
+        with patch.object(self.mod, "element_solids", side_effect=read_solids), \
+                patch.object(self.mod, "bbox_segments", return_value=[]), \
                 patch.object(self.mod, "solid_bounds", side_effect=lambda s: bounds[s]):
             self.assertEqual((["Beam"], 0), self.mod.route_clashes(["tray"], [("Beam", "beam", None),
                                                                                ("Far", "far", None)]))
             boolean.assert_called_once_with("t", "b", "Intersect")
-            boolean.return_value = SimpleNamespace(Volume=1e-9)
+            common.Dispose.assert_called_once_with()
+            boolean.return_value = SimpleNamespace(Volume=1e-9, Dispose=Mock())
             self.assertEqual(([], 0), self.mod.route_clashes(["tray"], [("Beam", "beam", None)]))
             boolean.side_effect = RuntimeError("boolean failed")
             self.assertEqual(([], 1), self.mod.route_clashes(["tray"], [("Beam", "beam", None)]))
@@ -1862,7 +2078,13 @@ class ScriptTests(unittest.TestCase):
         w.lblOptions, w.btnRegenerate = SimpleNamespace(Text=u""), SimpleNamespace(IsEnabled=True)
         w.set_params = Mock()
         transactions = []
-        self.mod.DB.Transaction = lambda doc, name: transactions.append(Mock()) or transactions[-1]
+        def transaction(doc, name):
+            tx = Mock()
+            tx.Start.return_value = "Started"
+            tx.RollBack.return_value = "RolledBack"
+            transactions.append(tx)
+            return tx
+        self.mod.DB.Transaction = transaction
         builds = []
 
         def build(doc, plan, params, trays, infos, learn=True):
@@ -1931,8 +2153,9 @@ class ScriptTests(unittest.TestCase):
         self.assertFalse(self.w.own_change)
         with patch.object(self.mod, "takeup_key", return_value=(6, 300, 100)), \
                 patch.object(self.mod, "measure_takeup", side_effect=RuntimeError("no fitting")):
-            self.w.ensure_takeup(self.doc, [source])
-        self.assertEqual({}, self.w.takeup[(6, 300, 100)])
+            with self.assertRaisesRegex(self.mod.UserError, "Could not measure"):
+                self.w.ensure_takeup(self.doc, [source])
+        self.assertNotIn((6, 300, 100), self.w.takeup)
         self.assertFalse(self.w.own_change)
 
     def test_bridge_pulls_back_trimmed_source_end(self):
@@ -2031,6 +2254,262 @@ class ScriptTests(unittest.TestCase):
         with self.assertRaisesRegex(self.mod.UserError, "missing or unloaded"):
             self.mod.CableTrayCoordinator.refresh_obstacles(
                 self.w, SimpleNamespace(GetElement=lambda _: None))
+
+    def test_large_selection_is_rejected_before_reading_any_elements(self):
+        doc = SimpleNamespace(GetElement=Mock())
+        selection = SimpleNamespace(GetElementIds=lambda: list(range(logic.MAX_OBSTACLES + 3)))
+        with self.assertRaisesRegex(self.mod.UserError, "selection is too large"):
+            self.w.load_selection(SimpleNamespace(Document=doc, Selection=selection))
+        doc.GetElement.assert_not_called()
+
+    def test_obstacle_planning_never_tessellates_native_geometry(self):
+        element = SimpleNamespace(Id=SimpleNamespace(Value=1), Name="Beam", Category=None,
+                                  get_Geometry=Mock(side_effect=AssertionError("must not tessellate")))
+        with patch.object(self.mod, "bbox_segments", return_value=box_faces(0, 100, 0, 100, 0, 100)):
+            obstacle = self.mod.read_obstacle(element)
+        self.assertTrue(obstacle["envelope"])
+        self.assertEqual(6, len(obstacle["segments"]))
+        element.get_Geometry.assert_not_called()
+
+    def test_duplicate_actions_and_cancelled_progress_do_not_run_model_work(self):
+        action = Mock()
+        self.assertTrue(self.w.run_in_revit("Apply", action))
+        self.assertFalse(self.w.run_in_revit("Apply", action))
+        progress = self.forms.ProgressBar.return_value.__enter__.return_value
+        progress.cancelled = True
+        self.w.run_queued("app")
+        action.assert_not_called()
+        self.assertFalse(self.w.busy)
+        self.assertIsNone(self.w.budget)
+        self.assertTrue(self.w.IsEnabled)
+        self.assertIn("Cancelled", self.w.status[-1])
+
+    def test_running_external_event_cannot_be_disposed_by_closing_window(self):
+        self.w.busy = True
+        args = SimpleNamespace(Cancel=False)
+        self.w.on_closing(None, args)
+        self.assertTrue(args.Cancel)
+        self.w.ext_event.Dispose.assert_not_called()
+        self.w.busy = False
+        args.Cancel = False
+        self.w.on_closing(None, args)
+        self.assertFalse(args.Cancel)
+
+    def test_typing_debounces_preview_and_invalidates_apply_until_tick(self):
+        w = self.w
+        w.plan = {"ok": True}
+        w.btnApply = SimpleNamespace(IsEnabled=True)
+        w.preview_timer, w.update_preview = Mock(), Mock()
+        w.param_changed(None, None)
+        w.param_changed(None, None)
+        self.assertIsNone(w.plan)
+        self.assertFalse(w.btnApply.IsEnabled)
+        w.update_preview.assert_not_called()
+        self.assertEqual(2, w.preview_timer.Start.call_count)
+        w.preview_tick(None, None)
+        w.update_preview.assert_called_once_with()
+        w.change_application, w.persist_settings = None, Mock()
+        w.preview_timer = SimpleNamespace(Stop=Mock(), Tick=EventHook())
+        w.preview_timer.Tick += w.preview_tick
+        w.on_closed(None, None)
+        w.preview_timer.Stop.assert_called_once_with()
+        self.assertEqual([], w.preview_timer.Tick.listeners)
+
+    def test_temporary_transactions_rollback_and_dispose_on_cancel_or_bad_start(self):
+        tx = Mock()
+        tx.Start.return_value, tx.RollBack.return_value = "Started", "RolledBack"
+        self.mod.DB.Transaction = Mock(return_value=tx)
+        with self.assertRaises(logic.WorkStopped):
+            with self.mod.rollback_scope(self.doc, "test"):
+                raise logic.WorkStopped("cancel", cancelled=True)
+        tx.RollBack.assert_called_once_with()
+        tx.Dispose.assert_called_once_with()
+        tx.reset_mock()
+        tx.Start.return_value = "not started"
+        with self.assertRaises(self.mod.UnsafeModelError):
+            with self.mod.rollback_scope(self.doc, "test"):
+                self.fail("must not enter")
+        tx.RollBack.assert_not_called()
+        tx.Dispose.assert_called_once_with()
+        tx.reset_mock()
+        tx.Start.return_value = "Started"
+        tx.RollBack.side_effect = RuntimeError("native rollback failed")
+        with self.assertRaisesRegex(self.mod.UnsafeModelError, "safely roll back"):
+            with self.mod.rollback_scope(self.doc, "test"):
+                pass
+        tx.Dispose.assert_called_once_with()
+
+    def test_each_trial_build_counts_its_own_native_work(self):
+        tx = Mock()
+        tx.Start.return_value, tx.RollBack.return_value = "Started", "RolledBack"
+        self.mod.DB.Transaction = Mock(return_value=tx)
+        parent = logic.WorkBudget(clock=lambda: 0.0)
+        parent.LIMITS = dict(parent.LIMITS, booleans=1)
+        self.w.budget = parent
+        seen = []
+
+        def build(*args, **kwargs):
+            seen.append(self.w.budget)
+            self.w.budget.check("booleans")
+            return [], [], []
+
+        candidate = {"plan": {}, "params": {}}
+        with patch.object(self.w, "checked_build", side_effect=build):
+            self.assertIsNone(self.w.trial_build(self.doc, candidate, [], []))
+            self.assertIsNone(self.w.trial_build(self.doc, candidate, [], []))
+        self.assertIsNot(seen[0], seen[1])
+        self.assertIs(parent, self.w.budget)
+        self.assertEqual(2, parent.counts["trials"])
+
+    def test_probe_elements_do_not_accumulate_and_regeneration_failure_aborts(self):
+        db, doc = self.mod.DB, MagicMock()
+        source = MagicMock()
+        source.Location.Curve.Direction.X, source.Location.Curve.Direction.Y = 1.0, 0.0
+        vector = MagicMock()
+        vector.GetLength.return_value = 1.0
+        transactions, live, peak = [], [], [0]
+
+        def transaction(*args):
+            tx = Mock()
+            tx.Start.return_value, tx.RollBack.return_value = "Started", "RolledBack"
+            tx.RollBack.side_effect = lambda: live.clear() or "RolledBack"
+            transactions.append(tx)
+            return tx
+
+        def segment(*args, **kwargs):
+            self.assertTrue(kwargs["probe"])
+            live.append(Mock())
+            peak[0] = max(peak[0], len(live))
+            return live[-1]
+
+        db.Transaction = db.SubTransaction = transaction
+        with patch.object(db, "XYZ", MagicMock(return_value=vector)), \
+                patch.object(self.mod, "xyz_tuple", return_value=(0, 0, 0)), \
+                patch.object(self.mod, "create_segment", side_effect=segment) as create, \
+                patch.object(self.mod, "connector_near", return_value=Mock()), \
+                patch.object(self.mod, "curve_length", return_value=ft(2900)), \
+                patch.object(self.mod, "adjustable_elbow", return_value={}):
+            measured = self.mod.measure_takeup(doc, source)
+            self.assertIn("tee_main", measured)
+            self.assertIn("union", measured)
+            self.assertEqual(3, peak[0])
+            self.assertEqual(41, create.call_count)
+            self.assertEqual([], live)
+            for tx in transactions:
+                tx.RollBack.assert_called_once_with()
+                tx.Dispose.assert_called_once_with()
+            transactions[:] = []
+            create.reset_mock()
+            doc.Create.NewElbowFitting.side_effect = self.mod.RegenerationFailedException("corrupt")
+            with self.assertRaises(self.mod.RegenerationFailedException):
+                self.mod.measure_takeup(doc, source)
+            self.assertEqual(2, create.call_count)
+            self.assertEqual(2, len(transactions))
+            self.assertEqual([], live)
+            for tx in transactions:
+                tx.Dispose.assert_called_once_with()
+
+    def test_native_failure_is_not_cached_or_retried_and_disables_tool(self):
+        source = object()
+        self.w.own_change = False
+        with patch.object(self.mod, "takeup_key", return_value=(1, 300, 100)), \
+                patch.object(self.mod, "measure_takeup",
+                             side_effect=self.mod.RegenerationFailedException("corrupt")) as measure:
+            with self.assertRaises(self.mod.RegenerationFailedException) as caught:
+                self.w.ensure_takeup(self.doc, [source, source])
+        measure.assert_called_once()
+        self.assertEqual({}, self.w.takeup)
+        self.assertFalse(self.w.own_change)
+        self.w.on_action_error("Apply", caught.exception)
+        self.assertFalse(self.w.IsEnabled)
+        self.assertFalse(self.w.run_in_revit("Apply", Mock()))
+        self.assertEqual(0, len(self.w.queue))
+
+    def test_native_union_failure_never_falls_back_to_connector_calls(self):
+        doc = FakeDoc()
+        a, b = self.make_tray(doc, 0, 1000), self.make_tray(doc, 1000, 2000)
+        doc.Create.NewUnionFitting = Mock(side_effect=self.mod.RegenerationFailedException("corrupt"))
+        with patch.object(a.connectors[1], "ConnectTo") as connect:
+            with self.assertRaises(self.mod.RegenerationFailedException):
+                self.mod.join(doc, a, b, a.connectors[1].Origin)
+        connect.assert_not_called()
+
+    def test_fitting_probes_copy_dimensions_not_every_project_parameter(self):
+        source, created = Mock(), Mock()
+        source.ReferenceLevel.Id = "level"
+        with patch.object(self.mod.CableTray, "Create", return_value=created), \
+                patch.object(self.mod, "tray_size", return_value=(ft(300), ft(100))), \
+                patch.object(self.mod, "copy_instance_data") as copy:
+            self.mod.create_segment(self.doc, source, {"start": (0, 0, 0), "end": (10, 0, 0)}, probe=True)
+        copy.assert_not_called()
+        self.assertEqual(2, created.get_Parameter.call_count)
+        self.assertEqual([ft(300), ft(100)],
+                         [call.args[0] for call in created.get_Parameter.return_value.Set.call_args_list])
+
+    def test_overcomplex_solids_release_owners_without_boolean_checks(self):
+        db = self.mod.DB
+        db.Options = Mock(return_value=Mock())
+        db.ViewDetailLevel = SimpleNamespace(Fine="Fine")
+        db.Solid = type("Solid", (), {})
+        solid = db.Solid()
+        solid.Faces = SimpleNamespace(Size=self.mod.MAX_SOLID_FACES + 1)
+        geometry = MagicMock()
+        geometry.__iter__.return_value = iter([solid])
+        element = Mock(get_Geometry=Mock(return_value=geometry))
+        with self.assertRaisesRegex(logic.WorkStopped, "too complex"):
+            with self.mod.element_solids(element):
+                self.fail("must reject geometry first")
+        geometry.Dispose.assert_called_once_with()
+        db.Options.return_value.Dispose.assert_called_once_with()
+
+    def test_distant_obstacles_never_extract_solids_and_boolean_work_is_bounded(self):
+        @contextmanager
+        def solids(element, transform=None, budget=None):
+            yield ["solid"]
+
+        near, far = box_faces(0, 1, 0, 1, 0, 1), box_faces(10, 11, 10, 11, 10, 11)
+        with patch.object(self.mod, "bbox_segments", side_effect=[near, far]), \
+                patch.object(self.mod, "element_solids") as read:
+            self.assertEqual(([], 0), self.mod.route_clashes(["tray"], [("Far", "far", None)]))
+        read.assert_not_called()
+        db = self.mod.DB
+        common = SimpleNamespace(Volume=0, Dispose=Mock())
+        boolean = Mock(return_value=common)
+        db.BooleanOperationsUtils = SimpleNamespace(ExecuteBooleanOperation=boolean)
+        db.BooleanOperationsType = SimpleNamespace(Intersect="Intersect")
+        budget = logic.WorkBudget(clock=lambda: 0.0)
+        budget.LIMITS = dict(budget.LIMITS, booleans=2)
+        with patch.object(self.mod, "bbox_segments", return_value=near), \
+                patch.object(self.mod, "element_solids", side_effect=solids), \
+                patch.object(self.mod, "solid_bounds", return_value=[(0, 1)] * 3):
+            with self.assertRaisesRegex(logic.WorkStopped, "booleans"):
+                self.mod.route_clashes(["a", "b", "c"], [("Near", "near", None)], budget)
+        self.assertEqual(2, boolean.call_count)
+        self.assertEqual(2, common.Dispose.call_count)
+
+    def test_apply_timeout_inside_transaction_rolls_back(self):
+        _, _, _, app = self.prepare_retry()
+        now = [0.0]
+        self.w.budget = logic.WorkBudget(clock=lambda: now[0])
+        build = self.w.checked_build
+
+        def expire(*args):
+            result = build(*args)
+            now[0] = 26.0
+            return result
+
+        with patch.object(self.w, "checked_build", side_effect=expire):
+            with self.assertRaisesRegex(logic.WorkStopped, "Time limit"):
+                self.w.do_apply(app, dict(logic.DEFAULT_PARAMS))
+        tx = self.revit.Transaction.return_value
+        self.assertIs(logic.WorkStopped, tx.__exit__.call_args[0][0])
+        self.assertIsNone(self.w.revert_record)
+
+    def test_unchecked_clashes_fail_closed(self):
+        _, _, _, app = self.prepare_retry()
+        with patch.object(self.mod, "route_clashes", return_value=([], 1)):
+            with self.assertRaisesRegex(self.mod.UserError, "could not be computed"):
+                self.w.do_apply(app, dict(logic.DEFAULT_PARAMS))
 
 
 if __name__ == "__main__":

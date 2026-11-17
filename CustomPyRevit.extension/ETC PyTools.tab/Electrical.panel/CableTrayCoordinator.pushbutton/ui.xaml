@@ -61,6 +61,31 @@
                                 <Button Content="Pick 2 tray ends" Click="pick_ends_clicked" HorizontalAlignment="Left"
                                         ToolTip="Pick the tray on each side of the gap (cut the gap first with Revit's tools)"/>
                                 <TextBlock x:Name="lblEnds" TextWrapping="Wrap" Foreground="DimGray" Margin="0,0,0,6"/>
+                                <Grid Margin="0,0,0,2">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="150"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition/><RowDefinition/>
+                                    </Grid.RowDefinitions>
+                                    <TextBlock Grid.Row="0" Text="Cut back A (mm)" VerticalAlignment="Center"/>
+                                    <TextBox Grid.Row="0" Grid.Column="1" x:Name="txtCutA" TextChanged="param_changed"
+                                             ToolTip="Cut the first tray's free end back by this much before routing. Blank = 0. Auto may cut back further if the fittings need room."/>
+                                    <TextBlock Grid.Row="1" Text="Cut back B (mm)" VerticalAlignment="Center"/>
+                                    <TextBox Grid.Row="1" Grid.Column="1" x:Name="txtCutB" TextChanged="param_changed"
+                                             ToolTip="Cut the second tray's free end back by this much before routing. Blank = 0. Ignored for the main tray of a tee."/>
+                                </Grid>
+                                <WrapPanel>
+                                    <Button Content="Pick cut points" Click="pick_bridge_cuts_clicked"
+                                            ToolTip="Click on each tray where its free end should be cut back to; fills in the mm values"/>
+                                    <Button Content="Reset" Click="clear_bridge_cuts_clicked"
+                                            ToolTip="Clear both cut-backs (Auto still pulls ends back if the fittings need room)"/>
+                                </WrapPanel>
+                                <CheckBox x:Name="chkCutPastFittings" Margin="0,2,0,6"
+                                          Checked="param_changed" Unchecked="param_changed"
+                                          Content="Allow cutting back past fittings (deletes elements; asks first)"
+                                          ToolTip="When a tray is too short for the fittings, plan the route from the next straight back along its connected run. The preview shows the deleted part dashed; Apply lists what will be deleted and asks before changing anything."/>
                             </StackPanel>
                             <WrapPanel>
                                 <Button Content="Add obstacle" Click="add_obstacle_clicked"
