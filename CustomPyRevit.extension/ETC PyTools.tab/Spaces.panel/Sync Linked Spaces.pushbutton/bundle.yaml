@@ -1,13 +1,17 @@
 title: Sync Linked Spaces
 tooltip: >-
-  Auto places spaces in every empty enclosed area, once per selected level (no
-  tags or Space Tag family needed), then batch name/number and remove automatic
-  spaces without a named/numbered room in selected links.
-  Choose phase, levels and height. Preview changes or check without editing.
-  Updates preserve IDs; confirmed level replacements are explicit.
-  Only automatic/tracked unmatched spaces are cleaned up; manual spaces are untouched.
-  Height is a separate checked batch. Completed batches/items survive Cancel
-  or ordinary item failures; failed stage commits are reported.
+  Multi-level MEP space sync, cleanup, and check against linked architectural
+  rooms. Supports three modes:
+  (1) Place + Sync + Cleanup: places spaces only in empty enclosed areas that
+  match a linked room (skipping voids/shafts), updates all existing spaces in
+  place, and removes unmatched default 'Space' elements.
+  (2) Sync & Cleanup Existing: updates names, numbers, and heights on existing
+  spaces and removes unmatched default 'Space' elements without creating new
+  spaces.
+  (3) Check Only: read-only audit showing mismatches, unmatched spaces, and
+  linked rooms missing a host space.
+  In-place updates preserve ElementIds and all parameters; confirmed level
+  replacements transfer writable shared/project custom instance parameters.
 author: Map-Sticks
 context: doc-project
 min_revit_version: 2023

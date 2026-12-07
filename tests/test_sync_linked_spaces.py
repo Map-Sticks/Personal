@@ -23,36 +23,94 @@ def room(key=KEY, level="1", point=(10, 20, 0), valid=True):
             "name": "Office", "number": "101"}
 
 
-def space(identifier="10", key=KEY, level="1", point=(10, 20, 0)):
+def space(identifier="10", key=KEY, level="1", point=(10, 20, 0), name="Office", number="101"):
     tracking = {"links": [key[0]], "phase": key[2], "key": key} if key else None
     return {"id": identifier, "uid": "uid-" + identifier, "tracking": tracking, "level": level,
-            "point": point, "name": "Office", "number": "101", "upper_level": level,
+            "point": point, "name": name, "number": number, "upper_level": level,
             "base_offset": 0, "limit_offset": HEIGHT, "area": 100, "pinned": False}
 
 
-def classify(existing, rooms, matches, links=("link-a",), levels=("1",), cleanup_safe=True):
-    return logic.classify_space(existing, rooms, matches, links, levels, "phase-a", cleanup_safe)
+def classify(existing, rooms, matches, links=("link-a",), levels=("1",), cleanup_safe=True,
+             manage_all=True, cleanup_mode="default_named_only"):
+    return logic.classify_space(existing, rooms, matches, links, levels, "phase-a",
+                                cleanup_safe, manage_all=manage_all, cleanup_mode=cleanup_mode)
 
 
 class ClassificationTests(unittest.TestCase):
-    def test_manual_spaces_are_never_updated_or_deleted_even_with_a_match(self):
-        for matches in ([], [room()]):
-            self.assertEqual("protected", classify(space(key=None), [room()], matches)[0])
+    def test_all_existing_spaces_are_managed_and_only_default_space_orphans_are_deleted(self):
+        # Untracked Revit/dRofus space sitting over a valid linked room is updated in place
+        untracked = space(key=None, name="Space", number="1")
+        self.assertEqual("update", classify(untracked, [room()], [room()])[0])
+        # Unmatched default 'Space' or blank-named space is queued for deletion
+        self.assertEqual("delete", classify(space(key=None, name="Space"), [], [])[0])
+        self.assertEqual("delete", classify(space(key=None, name="  "), [], [])[0])
+        # Unmatched custom-named space is kept for review, never deleted
+        self.assertEqual("orphan_keep", classify(space(key=None, name="Main Switchroom"), [], [])[0])
+        self.assertEqual("orphan_keep", classify(space(key=KEY, name="Main Switchroom"), [], [])[0])
 
-    def test_missing_or_invalid_room_removes_only_automatic_selected_scope(self):
+    def test_legacy_tracked_only_mode_still_protects_untracked_spaces(self):
+        for matches in ([], [room()]):
+            self.assertEqual(
+                "protected",
+                classify(space(key=None), [room()], matches, manage_all=False)[0],
+            )
+
+    def test_missing_or_invalid_room_removes_only_default_named_in_selected_scope(self):
+        default_sp = space(name="Space")
         for rooms in ([], [room(valid=False)]):
-            self.assertEqual("delete", classify(space(), rooms, [])[0])
-        for existing in (space(level="2"), space(key=("link-b", "r", "phase-a")),
-                         space(key=("link-a", "r", "phase-b"))):
+            self.assertEqual("delete", classify(default_sp, rooms, [])[0])
+        for existing in (space(level="2", name="Space"),
+                         space(key=("link-b", "r", "phase-a"), name="Space"),
+                         space(key=("link-a", "r", "phase-b"), name="Space")):
             self.assertEqual("protected", classify(existing, [], [])[0])
 
-    def test_pending_native_space_matches_or_is_cleaned_up_without_touching_manual_spaces(self):
-        pending = space()
+    def test_pending_native_space_matches_or_is_cleaned_up_by_name_rule(self):
+        pending = space(name="Space")
         pending["tracking"]["key"] = None
         self.assertEqual("update", classify(pending, [room()], [room()])[0])
         self.assertEqual("delete", classify(pending, [room()], [])[0])
         pending["tracking"]["links"].append("link-b")
         self.assertEqual("protected", classify(pending, [], [])[0])
+
+    def test_pinned_space_is_never_modified_or_deleted(self):
+        pinned = space(name="Space")
+        pinned["pinned"] = True
+        self.assertEqual("pinned", classify(pinned, [room()], [room()])[0])
+        self.assertEqual("pinned", classify(pinned, [], [])[0])
+
+    def test_level_matching_ignores_unrelated_levels_far_from_selected(self):
+        host_levels = [
+            {"id": "1", "elevation": 0.0},       # GROUND
+            {"id": "2", "elevation": 0.0},       # CEPS GROUND (ambiguous at 0.0)
+            {"id": "4", "elevation": 40.0},      # LEVEL 4 (selected)
+        ]
+        # Linked GROUND at 0.0 is >500 mm from LEVEL 4 -> ignored without ambiguity
+        status, lid = logic.match_linked_level(0.0, host_levels, {"4"})
+        self.assertEqual("ignore", status)
+        self.assertIsNone(lid)
+        # Linked L4 at 40.0 -> matches LEVEL 4
+        status, lid = logic.match_linked_level(40.0, host_levels, {"4"})
+        self.assertEqual("matched", status)
+        self.assertEqual("4", lid)
+        # Linked level 100 mm away from LEVEL 4 -> needs prompt
+        status, lid = logic.match_linked_level(40.0 + 100.0 / 304.8, host_levels, {"4"})
+        self.assertEqual("prompt", status)
+
+    def test_missing_rooms_returns_only_valid_unmatched_rooms_on_selected_levels(self):
+        r1 = room(key=("l", "r1", "p"), level="1")
+        r2 = room(key=("l", "r2", "p"), level="1")
+        r3 = room(key=("l", "r3", "p"), level="2")
+        r4 = room(key=("l", "r4", "p"), level="1", valid=False)
+        missing = logic.missing_rooms([r1, r2, r3, r4], {r1["key"]}, {"1"})
+        self.assertEqual([r2], missing)
+
+    def test_should_copy_parameter_filters_to_writable_custom_shared_instance_params(self):
+        self.assertTrue(logic.should_copy_parameter(False, True, False, "String"))
+        self.assertTrue(logic.should_copy_parameter(False, True, False, "Double"))
+        self.assertFalse(logic.should_copy_parameter(False, True, True, "String"))
+        self.assertFalse(logic.should_copy_parameter(True, True, False, "String"))
+        self.assertFalse(logic.should_copy_parameter(False, False, False, "String"))
+        self.assertFalse(logic.should_copy_parameter(False, True, False, "None"))
 
     def test_existing_id_updates_or_relocates_using_identity_not_name_or_number(self):
         existing = space()
@@ -149,7 +207,11 @@ class ApiTests(unittest.TestCase):
         self.revit = SimpleNamespace(doc=None, query=SimpleNamespace(get_name=lambda obj: obj.Name))
         self.db = SimpleNamespace(XYZ=Point, UV=lambda x, y: (x, y), LocationPoint=Location,
                                   IFailuresPreprocessor=object, ITransactionFinalizer=object,
-                                  BuiltInParameter=SimpleNamespace(ROOM_NAME="name",
+                                  StorageType=SimpleNamespace(String="String", Double="Double",
+                                                              Integer="Integer", ElementId="ElementId",
+                                                              None_="None"),
+                                  BuiltInParameter=SimpleNamespace(INVALID=-1,
+                                                                  ROOM_NAME="name",
                                                                   ROOM_NUMBER="number",
                                                                   ROOM_PHASE="phase",
                                                                   ROOM_UPPER_LEVEL="upper",
@@ -159,6 +221,8 @@ class ApiTests(unittest.TestCase):
                                   BuiltInCategory=SimpleNamespace(OST_Rooms="rooms",
                                                                   OST_MEPSpaces="spaces",
                                                                   OST_MEPSpaceTags="tags"))
+        # Add DB.StorageType.None attribute (reserved keyword in Python 3)
+        setattr(self.db.StorageType, "None", "None")
         pyrevit = ModuleType("pyrevit")
         pyrevit.forms, pyrevit.revit, pyrevit.DB = self.forms, self.revit, self.db
         pyrevit.script = SimpleNamespace(get_logger=Mock(return_value=Mock()),
@@ -210,25 +274,34 @@ class ApiTests(unittest.TestCase):
                                GetTotalTransform=lambda: transform)
         doc = SimpleNamespace(GetElement=lambda identifier: link_type)
         source_rooms = [linked_room, wrong_phase]
+        source_levels = [source_level]
         class Collector:
             def __init__(self, document):
                 self.document = document
+                self._items = source_rooms
+            def OfClass(self, cls):
+                self._items = source_levels
+                return self
             def OfCategory(self, category):
+                self._items = source_rooms
                 return self
             def WhereElementIsNotElementType(self):
-                return source_rooms
+                return self._items
+            def __iter__(self):
+                return iter(self._items)
         output = Mock()
         self.db.FilteredElementCollector = Collector
-        records = self.button.scan_rooms(doc, [link], host_phase, [host_level], {"1"}, output)
+        self.db.Level = object
+        records = self.button.scan_rooms(doc, [link], host_phase, [host_level], {"1"}, output, [])
         self.assertEqual(1, len(records))
         self.assertEqual(KEY, records[0]["key"])
         self.assertEqual("1", records[0]["level"])
         self.assertEqual((110, 10, 10), records[0]["point"])
         linked_room.IsPointInRoom.assert_not_called()
-        self.assertEqual(2, output.print_table.call_count)
         self.assertEqual("Architect New", output.print_table.call_args_list[0].kwargs["table_data"][0][1])
         ground_level = SimpleNamespace(Id=eid(21), ProjectElevation=0, Name="GROUND")
         source_elements[21] = ground_level
+        source_levels.append(ground_level)
         ground_room = copy.copy(linked_room)
         ground_room.UniqueId, ground_room.LevelId = "ground-room", eid(21)
         ground_invalid = copy.copy(ground_room)
@@ -241,23 +314,21 @@ class ApiTests(unittest.TestCase):
         scoped_output = Mock()
         with patch.object(self.button, "pick", side_effect=AssertionError("Unrelated level prompted")):
             self.button.scan_rooms(doc, [link], host_phase, [host_level, ground_a, ground_b],
-                                   {"1"}, scoped_output)
+                                   {"1"}, scoped_output, [])
         mapping = scoped_output.print_table.call_args_list[0].kwargs["table_data"]
         self.assertEqual(1, len(mapping))
         self.assertEqual("Host L1", mapping[0][4])
-        excluded = scoped_output.print_table.call_args_list[1].kwargs["table_data"]
-        self.assertEqual(1, len(excluded))
         original_parameter = linked_room.get_Parameter
         linked_room.get_Parameter = lambda field: (
             SimpleNamespace(AsString=lambda: " ") if field == "name" else original_parameter(field))
         records = self.button.scan_rooms(doc, [link], host_phase, [host_level, ground_a, ground_b],
-                                        {"1"}, output)
+                                        {"1"}, output, [])
         self.assertFalse(records[0]["valid"])
         self.assertIn("no name or number", records[0]["exclusion"])
         linked_room.get_Parameter = original_parameter
         linked_room.UnboundedHeight = 0
         records = self.button.scan_rooms(doc, [link], host_phase, [host_level, ground_a, ground_b],
-                                        {"1"}, output)
+                                        {"1"}, output, [])
         self.assertTrue(records[0]["protected"])
 
     def test_native_space_reference_is_matched_in_link_coordinates_at_interior_height(self):
@@ -375,11 +446,14 @@ class ApiTests(unittest.TestCase):
         self.revit.doc = doc
         phase = SimpleNamespace(UniqueId="phase-a", Name="New")
         level = SimpleNamespace(Id=SimpleNamespace(Value=1), Name="L1")
-        link = SimpleNamespace(UniqueId="link-a")
+        link = SimpleNamespace(UniqueId="link-a", Name="Arch")
         self.db.Transaction = Mock()
+        r = room()
+        r["link"] = link
         with patch.object(self.button, "choose_scope",
-                          return_value=("Check only", [link], phase, [level], [level], HEIGHT)), \
-             patch.object(self.button, "scan_rooms", return_value=[room()]), \
+                          return_value=(self.button.MODE_CHECK_ONLY, [link], phase, [level], [level], None)), \
+             patch.object(self.button, "scan_rooms", return_value=[r]), \
+             patch.object(self.button, "room_query_index", return_value={}), \
              patch.object(self.button, "scan_spaces", return_value=[]), \
              patch.object(self.button, "audit_spaces", return_value=[]), \
              patch.object(self.button, "synchronize") as synchronize:
@@ -462,18 +536,19 @@ class ApiTests(unittest.TestCase):
         doc.GetElement = elements.get
         first, second = space(), space("11")
         first["name"] = second["name"] = "Not named"
-        operations = [{"action": "update", "space": existing, "room": room(), "detail": ""}
+        operations = [{"action": "update", "space": existing, "room": room(),
+                       "detail": "", "needs_meta": True, "needs_height": False}
                       for existing in (first, second)]
-        def update(element, *args):
+        def update(element, *args, **kwargs):
             state[element.UniqueId] = "updated"
         def verify(element, *args):
             if element.UniqueId == "uid-11":
                 raise self.button.UserError("Tiny item read-back failure")
-        report, successful = [], set()
+        report, dest_spaces = [], {}
         with patch.object(self.button, "update_space", side_effect=update), \
              patch.object(self.button, "verify_space", side_effect=verify):
             self.button.process_operations(doc, operations, {"1": "level"}, "schema",
-                                           report, successful)
+                                           report, dest_spaces)
         self.assertEqual({"uid-10": "updated", "uid-11": "native"}, state)
         self.assertEqual(["UPDATE COMMITTED", "FAILED"], [row[0] for row in report])
         self.assertTrue(all(transaction.disposed for transaction in transactions))
@@ -521,71 +596,181 @@ class ApiTests(unittest.TestCase):
         self.assertTrue(transactions[-1].disposed)
         self.assertEqual([], self.button._PENDING_TRANSACTIONS)
 
-    def test_places_spaces_in_empty_enclosed_areas_without_tags_and_reruns_add_nothing(self):
+    def test_places_spaces_only_in_circuits_matching_linked_rooms_and_skips_voids(self):
         doc, state, _ = self.transaction_fixture()
         levels = [SimpleNamespace(Id=SimpleNamespace(Value=i), Name="L" + str(i),
                                   ProjectElevation=i * 10.0) for i in (1, 2)]
         phase = SimpleNamespace(Id=SimpleNamespace(Value=3), UniqueId="phase-a")
         uv = lambda x: SimpleNamespace(U=x, V=0.0)
-        circuits = [SimpleNamespace(GetPointInside=lambda x=x: uv(x)) for x in range(200)]
-        state["manual"] = {"xy": (0.0, 10.0)}
+        # Circuits 0..4: 0 is occupied, 1..2 have linked rooms, 3..4 are empty voids/shafts
+        circuits = [SimpleNamespace(Area=100.0, GetPointInside=lambda x=x: uv(float(x)))
+                    for x in range(5)]
+        state["existing"] = {"xy": (0.0, 10.0)}
         doc.get_PlanTopology = lambda level, ph: SimpleNamespace(Circuits=circuits)
+
         def at_point(point, ph):
             return next((uid for uid, item in state.items()
                          if item["xy"] == (point.X, point.Z - point.Z % 10)), None)
+
         def create(level, ph, point):
-            uid = "{}-{}".format(level.Name, point.U)
-            state[uid] = {"xy": (point.U, level.ProjectElevation)}
-            return SimpleNamespace(UniqueId=uid)
+            uid = "{}-{}".format(level.Name, int(point.U))
+            params = {"name": "Space", "number": "0",
+                      "upper": level.Id, "lower": 0.0, "offset": 0.0}
+            state[uid] = {"xy": (point.U, level.ProjectElevation), "params": params}
+            return SimpleNamespace(
+                Id=SimpleNamespace(Value=uid),
+                UniqueId=uid,
+                get_Parameter=lambda field: SimpleNamespace(
+                    IsReadOnly=False,
+                    AsString=lambda: params[field],
+                    AsElementId=lambda: params[field],
+                    AsDouble=lambda: params[field],
+                    Set=lambda v: params.__setitem__(field, v) or True,
+                ),
+            )
+
         doc.GetSpaceAtPoint = Mock(side_effect=at_point)
         doc.Create = SimpleNamespace(NewSpace=Mock(side_effect=create), NewSpaces2=Mock())
-        def track(spatial, schema, links, phase_uid, key=None):
-            state[spatial.UniqueId]["tracking"] = logic.tracking_payload(links, phase_uid, key)
-        def tracking(spatial, schema, phase_uid):
-            payload = state[spatial.UniqueId].get("tracking")
-            return logic.decode_tracking(payload) if payload else None
-        report = []
-        with patch.object(self.button, "write_tracking", side_effect=track), \
-             patch.object(self.button, "source_tracking", side_effect=tracking), \
-             patch.object(self.button, "ensure_schema", return_value="schema"), \
-             patch.object(self.button, "scan_spaces", return_value=[]), \
-             patch.object(self.button, "audit_spaces", return_value=[]):
-            for repeat in range(2):
-                self.button.synchronize(doc, [], phase, levels, HEIGHT, ["link-a"], report, False)
-        doc.Create.NewSpaces2.assert_not_called()
-        self.assertEqual(399, doc.Create.NewSpace.call_count)
-        placed = [row[2] for row in report if row[0] == "PLACE COMMITTED"]
-        self.assertEqual(["199 new spaces; 1 enclosed areas already had a space",
-                          "200 new spaces; 0 enclosed areas already had a space",
-                          "0 new spaces; 200 enclosed areas already had a space",
-                          "0 new spaces; 200 enclosed areas already had a space"], placed)
-        self.assertNotIn("tracking", state["manual"])
-        self.assertIsNone(logic.decode_tracking(state["L1-1"]["tracking"])["key"])
 
-    def test_replacements_keep_old_space_until_destination_succeeds(self):
+        def fake_match(x, y, level_id, room_index, check_cancel=None):
+            if x in (1.0, 2.0):
+                return [room(key=("link-a", "r-{}-{}".format(level_id, int(x)), "phase-a"),
+                             level=level_id)]
+            return []
+
+        report = []
+        with patch.object(self.button, "write_tracking"), \
+             patch.object(self.button, "ensure_schema", return_value="schema"), \
+             patch.object(self.button, "matching_rooms_at_xy", side_effect=fake_match):
+            for _ in range(2):
+                self.button.synchronize(doc, [], phase, levels, HEIGHT, ["link-a"],
+                                        report, False, [], {}, place_new=True)
+        doc.Create.NewSpaces2.assert_not_called()
+        # 2 rooms per level * 2 levels = 4 spaces total (voids at x=3,4 never created)
+        self.assertEqual(4, doc.Create.NewSpace.call_count)
+        self.assertEqual("Office", state["L1-1"]["params"]["name"])
+        self.assertEqual("101", state["L1-1"]["params"]["number"])
+        placed = [row[2] for row in report if row[0] == "PLACE COMMITTED"]
+        self.assertIn("2 new spaces placed & named; 1 already occupied; 2 non-room voids skipped", placed[0])
+        self.assertIn("0 new spaces placed & named; 3 already occupied; 2 non-room voids skipped", placed[2])
+
+    def test_sync_existing_mode_does_not_create_new_spaces(self):
         doc, state, _ = self.transaction_fixture()
-        original = SimpleNamespace(Pinned=False, Id=SimpleNamespace(Value=10))
+        level = SimpleNamespace(Id=SimpleNamespace(Value=1), Name="L1", ProjectElevation=0.0)
+        phase = SimpleNamespace(Id=SimpleNamespace(Value=3), UniqueId="phase-a")
+        report = []
+        with patch.object(self.button, "ensure_schema", return_value="schema"), \
+             patch.object(self.button, "circuit_place") as place_mock:
+            self.button.synchronize(doc, [], phase, [level], HEIGHT, ["link-a"],
+                                    report, False, [], {}, place_new=False)
+        place_mock.assert_not_called()
+
+    def test_circuit_place_skips_degenerate_circuit_and_deduplicates_room(self):
+        DB = self.button.DB
+        level = SimpleNamespace(Id=SimpleNamespace(Value=1), ProjectElevation=0.0, Name="LEVEL 4")
+        phase = SimpleNamespace(Id=SimpleNamespace(Value=10), UniqueId="ph-1")
+
+        class BadCircuit:
+            Area = 0.01
+            IsSpaceLocated = False
+            def GetPointInside(self):
+                raise Exception("Could not obtain valid UV point in this project from circuit.")
+
+        class GoodCircuit:
+            def __init__(self, u, v):
+                self.Area = 10.0
+                self.IsSpaceLocated = False
+                self._u = u
+                self._v = v
+            def GetPointInside(self):
+                return SimpleNamespace(U=self._u, V=self._v)
+
+        created_spaces = []
+
+        class FakeSpace:
+            def __init__(self, idx):
+                self.Id = SimpleNamespace(Value=idx)
+                self.UniqueId = "sp-{}".format(idx)
+                self.params = {}
+            def get_Parameter(self, bip):
+                outer = self
+                class P:
+                    IsReadOnly = False
+                    def Set(self, val):
+                        outer.params[bip] = val
+                        return True
+                    def AsElementId(self):
+                        return None
+                    def AsDouble(self):
+                        return 0.0
+                return P()
+
+        doc = SimpleNamespace(
+            Create=SimpleNamespace(NewSpace=lambda lvl, ph, uv: (
+                created_spaces.append(FakeSpace(100 + len(created_spaces))) or created_spaces[-1])),
+            get_PlanTopology=lambda lvl, ph: SimpleNamespace(
+                Circuits=[BadCircuit(), GoodCircuit(1.0, 2.0), GoodCircuit(1.5, 2.5)]),
+            GetSpaceAtPoint=lambda pt, ph: None,
+        )
+        r = room()
+        with patch.object(self.button, "matching_rooms_at_xy", return_value=[r]), \
+             patch.object(self.button, "write_tracking"):
+            created_map, occupied, skipped_unmatched, ambiguous = self.button.circuit_place(
+                doc, level, phase, ["link-a"], None, {}, None, lambda: None)
+        self.assertEqual(1, len(created_map))
+        self.assertEqual(1, len(created_spaces))
+        self.assertEqual(1, skipped_unmatched)
+        self.assertEqual(1, occupied)
+
+    def test_replacements_keep_old_space_until_destination_succeeds_and_transfer_custom_params(self):
+        doc, state, _ = self.transaction_fixture()
+        old_shared = SimpleNamespace(
+            IsShared=True, IsReadOnly=False, HasValue=True, StorageType="String",
+            GUID="guid-drofus", Definition=SimpleNamespace(Name="dRofus_ID", BuiltInParameter=-1),
+            AsString=lambda: "DR-42",
+        )
+        new_shared_val = {"val": ""}
+        new_shared = SimpleNamespace(
+            IsShared=True, IsReadOnly=False, HasValue=False, StorageType="String",
+            GUID="guid-drofus", Definition=SimpleNamespace(Name="dRofus_ID", BuiltInParameter=-1),
+            Set=lambda v: new_shared_val.__setitem__("val", v) or True,
+        )
+        old_builtin = SimpleNamespace(
+            IsShared=False, IsReadOnly=False, HasValue=True, StorageType="String",
+            Definition=SimpleNamespace(Name="Comments", BuiltInParameter=999),
+            AsString=lambda: "builtin-comment",
+        )
+        original = SimpleNamespace(Pinned=False, Id=SimpleNamespace(Value=10),
+                                   Parameters=[old_shared, old_builtin])
+        dest = SimpleNamespace(Pinned=False, Id=SimpleNamespace(Value=20),
+                               Parameters=[new_shared])
         state["uid-10"] = "old"
-        doc.GetElement = lambda uid: original if uid in state else None
+        state["uid-20"] = "new"
+        doc.GetElement = lambda uid: original if uid == "uid-10" and uid in state else (
+            dest if uid == "uid-20" else None)
         doc.Delete = lambda identifier: state.pop("uid-10") and [identifier]
         op = {"action": "replace", "space": space(), "room": room(level="2"), "detail": ""}
         report = []
+        # Without destination space in dest_spaces, old space is retained
         self.button.process_operations(doc, [op], {"1": "old", "2": "new"},
-                                       "schema", report, set(), replacements=True)
+                                       "schema", report, {}, replacements=True)
         self.assertIn("uid-10", state)
+        # With destination space present, custom shared param transfers and old space is removed
         self.button.process_operations(doc, [op], {"1": "old", "2": "new"},
-                                       "schema", report, {KEY}, replacements=True)
+                                       "schema", report, {KEY: "uid-20"}, replacements=True)
         self.assertNotIn("uid-10", state)
+        self.assertEqual("DR-42", new_shared_val["val"])
+        self.assertIn("Transferred 1 custom param(s)", report[-1][2])
 
     def test_unchanged_matching_space_is_not_recreated_or_rewritten(self):
         doc, state, transactions = self.transaction_fixture()
-        report, successful = [], set()
-        op = {"action": "update", "space": space(), "room": room(), "detail": "Already matches"}
+        report, dest_spaces = [], {}
+        op = {"action": "update", "space": space(), "room": room(),
+              "detail": "Already matches", "needs_meta": False, "needs_height": False}
         self.button.process_operations(doc, [op], {"1": "level"},
-                                       "schema", report, successful)
+                                       "schema", report, dest_spaces)
         self.assertEqual([], transactions)
-        self.assertEqual("UNCHANGED", report[0][0])
-        self.assertEqual({KEY}, successful)
+        self.assertEqual({KEY: "uid-10"}, dest_spaces)
 
     def test_one_level_placement_failure_does_not_undo_other_levels(self):
         doc, state, _ = self.transaction_fixture()
@@ -597,33 +782,14 @@ class ApiTests(unittest.TestCase):
                 state["L1"] = "unfinished"
                 raise self.button.UserError("This level could not be placed")
             state["L2"] = "native spaces"
-            return ["new"], 0
+            return {KEY: "uid-new"}, 0, 0, 0
         report = []
         with patch.object(self.button, "circuit_place", side_effect=create), \
-             patch.object(self.button, "ensure_schema", return_value="schema"), \
-             patch.object(self.button, "scan_spaces", return_value=[]), \
-             patch.object(self.button, "audit_spaces", return_value=[]):
+             patch.object(self.button, "ensure_schema", return_value="schema"):
             self.button.synchronize(doc, [], phase, [first, second], HEIGHT, ["link-a"],
-                                    report, False)
+                                    report, False, [], {}, place_new=True)
         self.assertEqual({"L2": "native spaces"}, state)
         self.assertEqual(["PLACE FAILED", "PLACE COMMITTED"], [row[0] for row in report])
-
-    def test_height_verification_accepts_equivalent_upper_level_and_reports_real_mismatch(self):
-        base = SimpleNamespace(ProjectElevation=20)
-        upper = SimpleNamespace(ProjectElevation=30, Name="L2")
-        values = {"upper": 2, "offset": HEIGHT - 10, "lower": 0}
-        original = SimpleNamespace(LevelId=1, LimitOffset=HEIGHT - 10,
-                                   get_Parameter=lambda field: SimpleNamespace(
-                                       AsElementId=lambda: values[field],
-                                       AsDouble=lambda: values[field]))
-        doc = SimpleNamespace(GetElement=lambda identifier: {1: base, 2: upper}[identifier])
-        ok, detail = self.button.height_measurement(original, doc, HEIGHT)
-        self.assertTrue(ok)
-        self.assertIn("actual 3000.00 mm", detail)
-        values["offset"] = 0
-        ok, detail = self.button.height_measurement(original, doc, HEIGHT)
-        self.assertFalse(ok)
-        self.assertIn("actual 3048.00 mm", detail)
 
     def test_cleanup_removes_generated_orphan_and_not_manual_space(self):
         doc, state, _ = self.transaction_fixture()
@@ -631,19 +797,19 @@ class ApiTests(unittest.TestCase):
         generated = SimpleNamespace(Pinned=False, Id=SimpleNamespace(Value=10))
         doc.GetElement = lambda uid: generated if uid in state else None
         doc.Delete = lambda identifier: state.pop("uid-10") and [identifier]
-        op = {"action": "delete", "space": space(), "room": None, "detail": ""}
+        op = {"action": "delete", "space": space(name="Space"), "room": None, "detail": ""}
         report = []
         self.button.process_operations(doc, [op], {"1": "level"}, "schema",
-                                       report, set())
+                                       report, {})
         self.assertEqual({"manual": "manual void"}, state)
         self.assertEqual("DELETE COMMITTED", report[0][0])
 
-    def test_unreadable_room_blocks_cleanup_only_on_selected_or_unknown_levels(self):
+    def test_unreadable_rooms_do_not_block_default_space_cleanup(self):
         bad_other = dict(room(level="9", valid=False), protected=True)
         bad_unknown = dict(room(level=None, valid=False), protected=True)
         self.assertFalse(self.button.cleanup_blocked([room(), bad_other], {"1"}))
-        self.assertTrue(self.button.cleanup_blocked([room(), bad_unknown], {"1"}))
-        self.assertTrue(self.button.cleanup_blocked(
+        self.assertFalse(self.button.cleanup_blocked([room(), bad_unknown], {"1"}))
+        self.assertFalse(self.button.cleanup_blocked(
             [dict(room(valid=False), protected=True)], {"1"}))
 
     def test_hundreds_of_names_use_one_outer_commit_and_one_regeneration(self):
@@ -653,33 +819,34 @@ class ApiTests(unittest.TestCase):
             existing = space(str(index))
             existing["name"] = "Old"
             state[existing["uid"]] = "old"
-            operations.append({"action": "update", "space": existing, "room": room(), "detail": ""})
+            operations.append({"action": "update", "space": existing, "room": room(),
+                               "detail": "", "needs_meta": True, "needs_height": False})
         doc.GetElement = lambda uid: SimpleNamespace(Pinned=False, UniqueId=uid)
         report = []
         with patch.object(self.button, "update_space",
-                          side_effect=lambda element, *args: state.update({element.UniqueId: "named"})), \
+                          side_effect=lambda element, *args, **kwargs: state.update({element.UniqueId: "named"})), \
              patch.object(self.button, "verify_space"):
             matched = self.button.process_operations(doc, operations, {"1": "level"}, "schema",
-                                                     report, set())
+                                                     report, {})
         self.assertEqual(400, len(matched))
         self.assertEqual({"named"}, set(state.values()))
         self.assertEqual(1, sum(t.label is not None for t in transactions))
         self.assertEqual(1, doc.Regenerate.call_count)
 
-    def test_native_room_lookup_is_once_per_space_for_common_height_and_manual_spaces_skip_it(self):
+    def test_native_room_lookup_is_once_per_space_for_common_height_and_manages_all_spaces(self):
         source = room()
-        box = SimpleNamespace(Min=Point(0, 0, 0), Max=Point(30, 30, 10))
-        bbox = Mock(return_value=box)
+        bbox = Mock()
         lookup = Mock(return_value=SimpleNamespace(UniqueId=KEY[1]))
         source.update(source_base=0, source_height=10, linked_level="20",
                       source_doc=SimpleNamespace(GetRoomAtPoint=lookup), source_phase="phase",
                       element=SimpleNamespace(get_BoundingBox=bbox),
                       transform=SimpleNamespace(Inverse=SimpleNamespace(OfPoint=lambda point: point)))
-        spaces = [space(str(index)) for index in range(400)] + [space("manual", key=None)]
+        spaces = [space(str(index)) for index in range(400)] + [space("untracked", key=None, name="Space")]
         operations = self.button.audit_spaces(spaces, [source], ["link-a"], {"1"}, "phase-a", [])
-        self.assertEqual(400, lookup.call_count)
-        bbox.assert_called_once_with(None)
-        self.assertEqual("protected", operations[-1]["action"])
+        self.assertEqual(401, lookup.call_count)
+        # No up-front get_BoundingBox calls for fast indexing
+        bbox.assert_not_called()
+        self.assertEqual("update", operations[-1]["action"])
 
     def test_indexed_room_lookup_recovers_clipped_height_and_rejects_void(self):
         source = room()
@@ -687,8 +854,7 @@ class ApiTests(unittest.TestCase):
             SimpleNamespace(UniqueId=KEY[1]) if 8 < point.Z < 9 and point.X != 15 else None))
         source.update(source_base=0, source_height=100, linked_level="20",
                       source_doc=SimpleNamespace(GetRoomAtPoint=lookup), source_phase="phase",
-                      element=SimpleNamespace(get_BoundingBox=lambda view: SimpleNamespace(
-                          Min=Point(0, 0, 8), Max=Point(30, 30, 9))),
+                      element=SimpleNamespace(get_BoundingBox=Mock()),
                       transform=SimpleNamespace(Inverse=SimpleNamespace(OfPoint=lambda point: point)))
         index = self.button.room_query_index([source])
         self.assertEqual([source], self.button.matching_rooms(space(), index, lambda: None))
@@ -702,8 +868,9 @@ class ApiTests(unittest.TestCase):
         for identifier in ("10", "11"):
             existing = space(identifier)
             existing["name"] = "Old"
-            operations.append({"action": "update", "space": existing, "room": room(), "detail": ""})
-        def update(element, *args):
+            operations.append({"action": "update", "space": existing, "room": room(),
+                               "detail": "", "needs_meta": True, "needs_height": False})
+        def update(element, *args, **kwargs):
             state[element.UniqueId] = "named"
             if element.UniqueId == "uid-11":
                 raise self.button.Cancelled()
@@ -711,7 +878,7 @@ class ApiTests(unittest.TestCase):
         with patch.object(self.button, "update_space", side_effect=update), \
              patch.object(self.button, "verify_space"):
             with self.assertRaises(self.button.Cancelled):
-                self.button.process_operations(doc, operations, {"1": "level"}, "schema", report, set())
+                self.button.process_operations(doc, operations, {"1": "level"}, "schema", report, {})
         self.assertEqual({"uid-10": "named", "uid-11": "old"}, state)
         self.assertEqual("UPDATE COMMITTED", report[0][0])
 
@@ -721,43 +888,20 @@ class ApiTests(unittest.TestCase):
         doc.GetElement = lambda uid: SimpleNamespace(Pinned=False, UniqueId=uid)
         existing = space()
         existing["name"] = "Old"
-        def update(element, *args):
+        def update(element, *args, **kwargs):
             state[element.UniqueId] = "named"
             transactions[0].commit_status = "RolledBack"
-        report, successful = [], set()
+        report, dest_spaces = [], {}
         with patch.object(self.button, "update_space", side_effect=update), \
              patch.object(self.button, "verify_space"):
             with self.assertRaises(self.button.UserError):
                 self.button.process_operations(
-                    doc, [{"action": "update", "space": existing, "room": room(), "detail": ""}],
-                    {"1": "level"}, "schema", report, successful)
+                    doc, [{"action": "update", "space": existing, "room": room(),
+                           "detail": "", "needs_meta": True, "needs_height": False}],
+                    {"1": "level"}, "schema", report, dest_spaces)
         self.assertEqual({"uid-10": "old"}, state)
         self.assertEqual("STAGE ROLLED BACK", report[0][0])
-        self.assertEqual(set(), successful)
-
-    def test_hundreds_of_heights_use_one_batch_and_height_failure_keeps_names(self):
-        doc, state, transactions = self.transaction_fixture()
-        matched = [(KEY, "uid-" + str(i)) for i in range(200)]
-        state.update({uid: "named" for key, uid in matched})
-        doc.GetElement = lambda uid: SimpleNamespace(Pinned=False, UniqueId=uid,
-                                                     Id=SimpleNamespace(Value=uid),
-                                                     LevelId=SimpleNamespace(Value=1))
-        report = []
-        def height(element, *args):
-            state[element.UniqueId] = "height set"
-        with patch.object(self.button, "height_parameters", side_effect=height), \
-             patch.object(self.button, "height_measurement", return_value=(True, "3000 mm")):
-            self.button.batch_heights(doc, matched, {"1": "level"}, HEIGHT, report)
-        self.assertEqual(1, sum(t.label is not None for t in transactions))
-        self.assertEqual(1, doc.Regenerate.call_count)
-        state.update({uid: "named" for key, uid in matched})
-        def rejected_height(element, *args):
-            state[element.UniqueId] = "height set"
-            next(t for t in reversed(transactions) if t.label is not None).commit_status = "RolledBack"
-        with patch.object(self.button, "height_parameters", side_effect=rejected_height):
-            self.button.batch_heights(doc, matched, {"1": "level"}, HEIGHT, report)
-        self.assertEqual({"named"}, set(state.values()))
-        self.assertEqual("HEIGHT STAGE FAILED", report[-1][0])
+        self.assertEqual({}, dest_spaces)
 
     def test_height_parameters_use_checked_set_skip_unchanged_and_report_read_only(self):
         values = {"upper": SimpleNamespace(Value=1), "lower": 0, "offset": HEIGHT}

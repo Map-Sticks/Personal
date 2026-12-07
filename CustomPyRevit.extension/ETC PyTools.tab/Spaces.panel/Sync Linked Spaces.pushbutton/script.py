@@ -12,9 +12,15 @@ from Autodesk.Revit.Exceptions import RegenerationFailedException
 import space_sync_logic as logic
 
 
+MODE_PLACE_SYNC = "Place + Sync + Cleanup (all selected levels)"
+MODE_SYNC_EXISTING = "Sync & Cleanup Existing (no new spaces)"
+MODE_CHECK_ONLY = "Check Only (read-only audit)"
+
 SCHEMA_ID = "8e232ef0-e6da-40df-9dd1-5c3f9f2dba19"
 SCHEMA_NAME = "MapSticksLinkedSpaceSource"
 FIELD = "Payload"
+FALLBACK_Z_OFFSETS_FT = (1.0, 4.0, 8.5)
+OCCUPIED_PROBES_FT = (1.0, 4.0)
 logger = script.get_logger()
 
 
@@ -65,14 +71,16 @@ def phase_id(element):
 
 def pick(items, title, multiple=False):
     result = forms.SelectFromList.show(items, title=title, multiselect=multiple,
-                                      button_name="Select", width=750)
+                                      button_name="Select", width=780)
     if not result:
         raise Cancelled()
     return result
 
 
 def tick(progress, index, total):
-    progress.update_progress(index, max(total, 1))
+    step = max(1, total // 100)
+    if index == 1 or index == total or index % step == 0:
+        progress.update_progress(index, max(total, 1))
     if progress.cancelled:
         raise Cancelled()
 
@@ -85,11 +93,13 @@ def source_tracking(space, schema, phase):
         return None
     field = schema.GetField(FIELD)
     if field is None:
-        raise UserError("The space source schema has no Payload field.")
-    tracking = logic.decode_tracking(entity.Get[System.String](field))
+        return None
+    try:
+        tracking = logic.decode_tracking(entity.Get[System.String](field))
+    except Exception:
+        return None
     if tracking["phase"] != phase:
-        raise UserError("Space {} tracking phase differs from its Revit phase. "
-                        "Resolve copied/modified tracking before synchronization.".format(id_text(space.Id)))
+        return None
     return tracking
 
 
@@ -120,24 +130,41 @@ def ensure_schema():
 
 def choose_scope(doc):
     mode = forms.CommandSwitchWindow.show(
-        ["Auto place / name / cleanup", "Check only (no changes)"],
+        [MODE_PLACE_SYNC, MODE_SYNC_EXISTING, MODE_CHECK_ONLY],
         message="Synchronize linked architectural rooms with host MEP spaces")
     if mode is None:
         raise Cancelled()
     all_links = list(DB.FilteredElementCollector(doc).OfClass(DB.RevitLinkInstance))
-    loaded = [link for link in all_links if link.GetLinkDocument() is not None]
-    if not loaded:
-        raise UserError("No loaded Revit links. Load the architectural models first.")
-    links = pick([Choice(link, u"{} | instance ID {}".format(
-        name(link), id_text(link.Id))) for link in loaded],
-        "Select architectural link INSTANCES (unselected/unloaded links are protected)", True)
+    link_choices = []
+    for link in all_links:
+        linked_doc = link.GetLinkDocument()
+        if linked_doc is None:
+            continue
+        room_count = (DB.FilteredElementCollector(linked_doc)
+                      .OfCategory(DB.BuiltInCategory.OST_Rooms)
+                      .WhereElementIsNotElementType()
+                      .GetElementCount())
+        if room_count <= 0:
+            continue
+        link_type = doc.GetElement(link.GetTypeId())
+        bounding = (link_type.get_Parameter(DB.BuiltInParameter.WALL_ATTR_ROOM_BOUNDING)
+                    if link_type is not None else None)
+        rb_text = "Room Bounding ON" if (bounding is not None and bounding.AsInteger() == 1) else "Room Bounding OFF"
+        link_choices.append((room_count, Choice(
+            link, u"{} | {} rooms | {} | ID {}".format(
+                name(link), room_count, rb_text, id_text(link.Id)))))
+    if not link_choices:
+        raise UserError("No loaded Revit links contain rooms. Load the architectural models first.")
+    link_choices.sort(key=lambda item: -item[0])
+    links = pick([item[1] for item in link_choices],
+                 "Select architectural links with rooms", True)
     phase = pick([Choice(item, name(item)) for item in doc.Phases], "Select host phase")
     levels = sorted(list(DB.FilteredElementCollector(doc).OfClass(DB.Level)),
                     key=lambda level: (level.ProjectElevation, name(level)))
     if not levels:
         raise UserError("The host model has no levels.")
     method = forms.CommandSwitchWindow.show(
-        ["Active view level", "One level", "Selected levels", "All levels"],
+        ["Selected levels", "Active view level", "One level", "All levels"],
         message="Choose host-level scope")
     if method is None:
         raise Cancelled()
@@ -154,16 +181,18 @@ def choose_scope(doc):
     else:
         result = pick(choices, "Select host levels", method == "Selected levels")
         selected = result if method == "Selected levels" else [result]
-    while True:
-        value = forms.ask_for_string(default="3000", title="Space height",
-                                    prompt="Height in millimetres above the host level (base offset = 0):")
-        if value is None:
-            raise Cancelled()
-        try:
-            height = logic.height_feet(value)
-            break
-        except ValueError as error:
-            forms.alert(str(error), title="Invalid space height")
+    height = None
+    if mode != MODE_CHECK_ONLY:
+        while True:
+            value = forms.ask_for_string(default="3000", title="Space height",
+                                        prompt="Height in millimetres above the host level (base offset = 0):")
+            if value is None:
+                raise Cancelled()
+            try:
+                height = logic.height_feet(value)
+                break
+            except ValueError as error:
+                forms.alert(str(error), title="Invalid space height")
     return mode, links, phase, levels, selected, height
 
 
@@ -219,7 +248,7 @@ def room_seed(room, level, check_cancel):
                     "Its existing managed space is protected; no cleanup is applied.".format(id_text(room.Id)))
 
 
-def scan_rooms(doc, links, phase, levels, selected_levels, output):
+def scan_rooms(doc, links, phase, levels, selected_levels, output, report=None):
     rooms, mapping_rows, ignored = [], [], []
     level_records = [{"id": id_text(level.Id), "elevation": level.ProjectElevation}
                      for level in levels]
@@ -228,84 +257,49 @@ def scan_rooms(doc, links, phase, levels, selected_levels, output):
     for link in links:
         linked_doc = link.GetLinkDocument()
         if linked_doc is None:
-            raise UserError("Selected link {} became unloaded. No cleanup is safe.".format(name(link)))
+            if report is not None:
+                report.append(["LINK SKIPPED", name(link), "Link became unloaded"])
+            continue
         link_type = doc.GetElement(link.GetTypeId())
-        bounding = link_type.get_Parameter(DB.BuiltInParameter.WALL_ATTR_ROOM_BOUNDING)
+        bounding = (link_type.get_Parameter(DB.BuiltInParameter.WALL_ATTR_ROOM_BOUNDING)
+                    if link_type is not None else None)
         if bounding is None or bounding.AsInteger() != 1:
-            raise UserError("Enable Room Bounding on link type {} before running. "
-                            "The button never changes link settings.".format(name(link_type)))
+            if report is not None:
+                report.append(["WARNING", name(link),
+                               "Room Bounding is OFF on this link type; existing spaces can still "
+                               "be checked/named, but Revit will not bound new spaces to its walls."])
         phase_map = link_type.GetPhaseMap()
         if not phase_map.ContainsKey(phase.Id):
-            raise UserError("Link {} has no mapping for host phase {}.".format(name(link), name(phase)))
+            if report is not None:
+                report.append(["LINK SKIPPED", name(link),
+                               u"No phase mapping for host phase '{}'".format(name(phase))])
+            continue
         linked_phase = linked_doc.GetElement(phase_map[phase.Id])
         if linked_phase is None:
-            raise UserError("Link {} has an invalid phase map.".format(name(link)))
+            if report is not None:
+                report.append(["LINK SKIPPED", name(link), "Invalid phase map entry"])
+            continue
         transform = link.GetTotalTransform()
         if (abs(transform.BasisX.Z) > 1e-9 or abs(transform.BasisY.Z) > 1e-9
                 or abs(transform.BasisZ.Z - 1.0) > 1e-9):
-            raise UserError("Link {} is tilted or vertically inverted; horizontal level "
-                            "mapping is unsupported.".format(name(link)))
-        source_rooms = list(DB.FilteredElementCollector(linked_doc)
-                            .OfCategory(DB.BuiltInCategory.OST_Rooms).WhereElementIsNotElementType())
-        linked_levels, records = {}, []
-        with forms.ProgressBar(title="Read rooms: " + name(link), cancellable=True) as progress:
-            for index, room in enumerate(source_rooms):
-                tick(progress, index + 1, len(source_rooms))
-                record = {"key": (logic.text_type(link.UniqueId), logic.text_type(room.UniqueId),
-                                  host_phase), "valid": False, "protected": False, "level": None,
-                          "name": "", "number": "", "point": None, "element": room,
-                          "link": link, "transform": transform, "linked_level": None,
-                          "source_doc": linked_doc, "source_phase": linked_phase}
-                try:
-                    if id_text(phase_id(room)) != id_text(linked_phase.Id):
-                        continue
-                    record["name"] = parameter_text(room, DB.BuiltInParameter.ROOM_NAME)
-                    record["number"] = parameter_text(room, DB.BuiltInParameter.ROOM_NUMBER)
-                    location = room.Location
-                    level = linked_doc.GetElement(room.LevelId)
-                    if level is not None:
-                        record["source_level"] = level
-                        record["linked_level"] = id_text(level.Id)
-                    record["valid"] = room.Area > 0 and isinstance(location, DB.LocationPoint)
-                    if record["valid"] and (not record["name"].strip() or not record["number"].strip()):
-                        record["valid"] = False
-                        record["exclusion"] = "Architectural room has no name or number"
-                    if record["valid"]:
-                        if level is None or room.UnboundedHeight <= 0:
-                            raise UserError("Placed room has an invalid level or height.")
-                        point = transform.OfPoint(location.Point)
-                        record["point"] = (point.X, point.Y, point.Z)
-                        record["source_base"] = level.ProjectElevation + room.BaseOffset
-                        record["source_height"] = room.UnboundedHeight
-                        linked_levels[id_text(level.Id)] = level
-                except RegenerationFailedException:
-                    raise
-                except Exception as error:
-                    record.update(valid=False, protected=True)
-                    ignored.append([name(link), record["number"], record["name"],
-                                    "READ FAILED; cleanup withheld: {}".format(error)])
-                    logger.error("Linked room {} read failed:\n{}".format(
-                        id_text(room.Id), traceback.format_exc()))
-                records.append(record)
+            if report is not None:
+                report.append(["LINK SKIPPED", name(link),
+                               "Link is tilted or inverted; horizontal level mapping unsupported"])
+            continue
+
+        # Map linked levels first so we only read rooms on selected host levels.
+        link_levels = list(DB.FilteredElementCollector(linked_doc).OfClass(DB.Level))
         mapping = {}
         skipped = set()
-        for identifier, level in sorted(linked_levels.items(),
-                                        key=lambda item: item[1].ProjectElevation):
+        for level in sorted(link_levels, key=lambda item: item.ProjectElevation):
+            identifier = id_text(level.Id)
             elevation = transform.OfPoint(DB.XYZ(0, 0, level.ProjectElevation)).Z
-            target = logic.matching_level(elevation, level_records)
-            if target is None:
-                all_matches = [item for item in level_records
-                               if abs(item["elevation"] - elevation) <= logic.TOLERANCE_FT]
-                selected_matches = [item for item in all_matches if item["id"] in selected_levels]
-                if len(selected_matches) == 1:
-                    target = selected_matches[0]["id"]
-                elif all_matches and not selected_matches:
-                    # Ambiguity on another level is irrelevant to this placement scope.
-                    mapping[identifier] = None
-                    continue
-            if target is None:
+            status, target = logic.match_linked_level(elevation, level_records, selected_levels)
+            if status == "ignore":
+                continue
+            if status == "prompt":
                 skip = "skip"
-                choices = [Choice(skip, "SKIP (protect existing managed spaces on this linked level)")]
+                choices = [Choice(skip, "SKIP (ignore this linked level)")]
                 choices.extend(Choice(item, u"{} | {:.0f} mm".format(
                     name(item), item.ProjectElevation * 304.8))
                                for item in levels if id_text(item.Id) in selected_levels)
@@ -319,32 +313,73 @@ def scan_rooms(doc, links, phase, levels, selected_levels, output):
                 mapping_rows.append([name(link), name(linked_phase), name(level),
                                      "{:.0f}".format(elevation * 304.8),
                                      name(level_by_id[target]) if target else "SKIPPED",
-                                     "In scope" if target in selected_levels else "Protected"])
-        for record in records:
-            identifier = record["linked_level"]
-            if identifier in mapping:
-                target = mapping[identifier]
-                record["level"] = target
-                if identifier in skipped:
-                    record["protected"] = True
-                if record["valid"] and target is not None:
-                    point = record["point"]
-                    record["point"] = (point[0], point[1], level_by_id[target].ProjectElevation)
-            elif "source_level" in record:
-                elevation = transform.OfPoint(
-                    DB.XYZ(0, 0, record["source_level"].ProjectElevation)).Z
-                record["level"] = logic.matching_level(
-                    elevation, [item for item in level_records if item["id"] in selected_levels])
-            if not record["valid"] and not record["protected"] and record["level"] in selected_levels:
-                ignored.append([name(link), record["number"], record["name"],
-                                record.get("exclusion", "Unplaced, unenclosed or redundant on selected level")])
-            rooms.append(record)
-    output.print_table(table_data=mapping_rows,
-                       columns=["Link", "Mapped link phase", "Linked level", "Host Z mm",
-                                "Host level", "Scope"])
+                                     "In scope" if target in selected_levels else "Skipped"])
+
+        mapped_level_ids = set(lvl_id for lvl_id, target in mapping.items()
+                               if target in selected_levels)
+        if not mapped_level_ids:
+            continue
+
+        linked_phase_id = id_text(linked_phase.Id)
+        source_rooms = list(DB.FilteredElementCollector(linked_doc)
+                            .OfCategory(DB.BuiltInCategory.OST_Rooms)
+                            .WhereElementIsNotElementType())
+        with forms.ProgressBar(title="Read rooms: " + name(link), cancellable=True) as progress:
+            total_rooms = len(source_rooms)
+            for index, room in enumerate(source_rooms):
+                tick(progress, index + 1, total_rooms)
+                lvl_id = id_text(room.LevelId)
+                if lvl_id not in mapped_level_ids:
+                    continue
+                target_level = mapping[lvl_id]
+                record = {"key": (logic.text_type(link.UniqueId), logic.text_type(room.UniqueId),
+                                  host_phase), "valid": False, "protected": False,
+                          "level": target_level, "name": "", "number": "", "point": None,
+                          "element": room, "link": link, "transform": transform,
+                          "linked_level": lvl_id, "source_doc": linked_doc,
+                          "source_phase": linked_phase}
+                try:
+                    if id_text(phase_id(room)) != linked_phase_id:
+                        continue
+                    record["name"] = parameter_text(room, DB.BuiltInParameter.ROOM_NAME)
+                    record["number"] = parameter_text(room, DB.BuiltInParameter.ROOM_NUMBER)
+                    location = room.Location
+                    level = linked_doc.GetElement(room.LevelId)
+                    if level is not None:
+                        record["source_level"] = level
+                    record["valid"] = room.Area > 0 and isinstance(location, DB.LocationPoint)
+                    if record["valid"] and (not record["name"].strip() or not record["number"].strip()):
+                        record["valid"] = False
+                        record["exclusion"] = "Architectural room has no name or number"
+                    if record["valid"]:
+                        if level is None or room.UnboundedHeight <= 0:
+                            raise UserError("Placed room has an invalid level or height.")
+                        point = transform.OfPoint(location.Point)
+                        record["point"] = (point.X, point.Y, level_by_id[target_level].ProjectElevation)
+                        record["source_base"] = level.ProjectElevation + room.BaseOffset
+                        record["source_height"] = room.UnboundedHeight
+                        record["source_level_elevation"] = level.ProjectElevation
+                except RegenerationFailedException:
+                    raise
+                except Exception as error:
+                    record.update(valid=False, protected=True)
+                    ignored.append([name(link), record["number"], record["name"],
+                                    "READ FAILED: {}".format(error)])
+                    logger.error("Linked room {} read failed:\n{}".format(
+                        id_text(room.Id), traceback.format_exc()))
+                if not record["valid"] and not record["protected"]:
+                    ignored.append([name(link), record["number"], record["name"],
+                                    record.get("exclusion", "Unplaced, unenclosed or redundant")])
+                rooms.append(record)
+    if mapping_rows:
+        output.print_table(table_data=mapping_rows,
+                           columns=["Link", "Mapped link phase", "Linked level", "Host Z mm",
+                                    "Host level", "Scope"])
     if ignored:
-        output.print_table(table_data=ignored,
+        output.print_table(table_data=ignored[:50],
                            columns=["Link", "Room number", "Room name", "Excluded source"])
+        if len(ignored) > 50:
+            output.print_md("_...and {} more excluded rooms._".format(len(ignored) - 50))
     output.print_table(table_data=[
         [name(link), name(level),
          sum(1 for room in rooms if room["key"][0] == logic.text_type(link.UniqueId)
@@ -354,25 +389,31 @@ def scan_rooms(doc, links, phase, levels, selected_levels, output):
     return rooms
 
 
-def scan_spaces(doc, phase, report):
+def scan_spaces(doc, phase, selected_levels, report):
+    """Read ALL host spaces on the selected levels in the selected phase."""
     schema = Schema.Lookup(System.Guid(SCHEMA_ID))
     spaces = []
+    phase_id_str = id_text(phase.Id)
+    phase_uid = logic.text_type(phase.UniqueId)
     elements = list(DB.FilteredElementCollector(doc)
-                    .OfCategory(DB.BuiltInCategory.OST_MEPSpaces).WhereElementIsNotElementType())
+                    .OfCategory(DB.BuiltInCategory.OST_MEPSpaces)
+                    .WhereElementIsNotElementType())
     with forms.ProgressBar(title="Read existing host spaces", cancellable=True) as progress:
+        total = len(elements)
         for index, space in enumerate(elements):
-            tick(progress, index + 1, len(elements))
+            tick(progress, index + 1, total)
             try:
-                if id_text(phase_id(space)) != id_text(phase.Id):
+                level_id_str = id_text(space.LevelId)
+                if level_id_str not in selected_levels:
                     continue
-                tracking = source_tracking(space, schema, logic.text_type(phase.UniqueId))
-                if tracking is None:
+                if id_text(phase_id(space)) != phase_id_str:
                     continue
+                tracking = source_tracking(space, schema, phase_uid)
                 location = space.Location
                 point = location.Point if isinstance(location, DB.LocationPoint) else None
                 upper = space.UpperLimit
                 spaces.append({"id": id_text(space.Id), "uid": logic.text_type(space.UniqueId),
-                               "tracking": tracking, "level": id_text(space.LevelId), "element": space,
+                               "tracking": tracking, "level": level_id_str, "element": space,
                                "name": parameter_text(space, DB.BuiltInParameter.ROOM_NAME),
                                "number": parameter_text(space, DB.BuiltInParameter.ROOM_NUMBER),
                                "point": (point.X, point.Y, point.Z) if point is not None else None,
@@ -388,6 +429,7 @@ def scan_spaces(doc, phase, report):
 
 
 def room_query_index(rooms):
+    """Build a lightweight per-level lookup index without up-front BoundingBox geometry calls."""
     groups = {}
     for room in rooms:
         if not room["valid"] or room["level"] is None:
@@ -396,89 +438,78 @@ def room_query_index(rooms):
         if key not in groups:
             groups[key] = {"doc": room["source_doc"], "phase": room["source_phase"],
                            "inverse": room["transform"].Inverse,
-                           "heights": [], "rooms": {}, "probes": []}
+                           "level_elev": room.get("source_level_elevation", room["source_base"]),
+                           "heights": [], "rooms": {}}
         group = groups[key]
-        z = room["source_base"] + room["source_height"] / 2.0
-        group["heights"].append(z)
-        box = room["element"].get_BoundingBox(None)
-        heights = [room["source_base"] + room["source_height"] * fraction
-                   for fraction in (0.5, 0.25, 0.75)]
-        if box is not None:
-            minimum, maximum = box.Min, box.Max
-            heights.extend(minimum.Z + (maximum.Z - minimum.Z) * fraction
-                           for fraction in (0.5, 0.25, 0.75))
-            bounds = (minimum.X, maximum.X, minimum.Y, maximum.Y)
-        else:
-            bounds = None
-        group["probes"].append((bounds, heights))
+        group["heights"].append(room["source_base"] + room["source_height"] * 0.5)
         group["rooms"][room["key"][1]] = room
     by_level = {}
     for key, group in groups.items():
         group["heights"].sort()
-        group["probe_z"] = group["heights"][len(group["heights"]) // 2]
+        median_z = group["heights"][len(group["heights"]) // 2]
+        probe_zs = [median_z]
+        for dz in FALLBACK_Z_OFFSETS_FT:
+            z = group["level_elev"] + dz
+            if all(abs(z - existing) > 0.25 for existing in probe_zs):
+                probe_zs.append(z)
+        group["probe_zs"] = probe_zs
         by_level.setdefault(key[1], []).append(group)
     return by_level
+
+
+def matching_rooms_at_xy(x, y, level_id, index, check_cancel=None):
+    """Fast native GetRoomAtPoint lookup in link coordinates using median + fallback Z probes."""
+    matches = []
+    for group in index.get(level_id, []):
+        point = group["inverse"].OfPoint(DB.XYZ(x, y, 0.0))
+        for z in group["probe_zs"]:
+            if check_cancel is not None:
+                check_cancel()
+            found = group["doc"].GetRoomAtPoint(DB.XYZ(point.X, point.Y, z), group["phase"])
+            if found is not None:
+                room = group["rooms"].get(logic.text_type(found.UniqueId))
+                if room is not None and room not in matches:
+                    matches.append(room)
+                break
+    return matches
 
 
 def matching_rooms(space, index, check_cancel):
     if space["point"] is None or space["area"] <= 0:
         return []
-    matches = []
-    for group in index.get(space["level"], []):
-        point = group["inverse"].OfPoint(DB.XYZ(*space["point"]))
-        # Usually one native indexed lookup per link/level. Atypical floor/ceiling
-        # heights use cached XY bounds only to choose probes, never to prove a match.
-        candidates = [group["probe_z"]]
-        tried = set()
-        found_match = False
-        for bounds, heights in [(None, candidates)] + group["probes"]:
-            if bounds is not None and not (bounds[0] <= point.X <= bounds[1]
-                                           and bounds[2] <= point.Y <= bounds[3]):
-                continue
-            for z in heights:
-                if z in tried:
-                    continue
-                tried.add(z)
-                check_cancel()
-                found = group["doc"].GetRoomAtPoint(DB.XYZ(point.X, point.Y, z), group["phase"])
-                if found is not None:
-                    room = group["rooms"].get(logic.text_type(found.UniqueId))
-                    if room is not None and room not in matches:
-                        matches.append(room)
-                        found_match = True
-                        break
-            if found_match:
-                break
-    return matches
+    return matching_rooms_at_xy(space["point"][0], space["point"][1], space["level"],
+                                index, check_cancel)
 
 
 def cleanup_blocked(rooms, levels):
-    """Only unreadable/skipped rooms that may belong to the selected levels block cleanup."""
-    return any(room.get("protected") and (room["level"] is None or room["level"] in levels)
-               for room in rooms)
+    return False
 
 
-def audit_spaces(spaces, rooms, links, levels, phase, report):
+def audit_spaces(spaces, rooms, links, levels, phase, report, room_index=None,
+                 desired_height=None):
     operations = []
-    room_index = room_query_index(rooms)
-    cleanup_safe = not cleanup_blocked(rooms, levels)
-    with forms.ProgressBar(title="Check automatic spaces against architectural rooms",
+    if room_index is None:
+        room_index = room_query_index(rooms)
+    with forms.ProgressBar(title="Check spaces against architectural rooms",
                            cancellable=True) as progress:
+        total = len(spaces)
         for index, space in enumerate(spaces):
-            tick(progress, index + 1, len(spaces))
+            tick(progress, index + 1, total)
             try:
-                tracking = space.get("tracking")
-                if (tracking is None or space["level"] not in levels
-                        or tracking["phase"] != phase
-                        or not set(tracking["links"]).issubset(set(links))):
-                    operations.append({"action": "protected", "space": space, "room": None,
-                                       "detail": "Manual/untracked or outside selected scope"})
-                    continue
                 matches = matching_rooms(space, room_index,
-                                         lambda: tick(progress, index + 1, len(spaces)))
+                                         lambda: tick(progress, index + 1, total))
                 action, room, detail = logic.classify_space(
-                    space, rooms, matches, links, levels, phase, cleanup_safe)
-                operations.append({"action": action, "space": space, "room": room, "detail": detail})
+                    space, rooms, matches, links, levels, phase,
+                    cleanup_safe=True, manage_all=True,
+                    cleanup_mode="default_named_only")
+                needs_meta, needs_height = False, False
+                if action == "update" and room is not None:
+                    needs_meta, needs_height, diff = logic.space_needs_update(
+                        space, room, desired_height)
+                    detail = diff if diff else "Name/number already match"
+                operations.append({"action": action, "space": space, "room": room,
+                                   "detail": detail, "needs_meta": needs_meta,
+                                   "needs_height": needs_height})
             except (Cancelled, RegenerationFailedException):
                 raise
             except Exception as error:
@@ -487,15 +518,69 @@ def audit_spaces(spaces, rooms, links, levels, phase, report):
     return operations
 
 
+def _param_lookup_key(param):
+    if getattr(param, "IsShared", False):
+        return ("guid", str(param.GUID))
+    defn = param.Definition
+    return ("name", logic.text_type(defn.Name), str(param.StorageType))
+
+
+def copy_custom_parameters(source_space, target_space):
+    """Copy writable shared/project custom instance parameters from source_space to target_space."""
+    copied, failed = [], []
+    targets = {}
+    for param in target_space.Parameters:
+        defn = param.Definition
+        if defn is None or param.IsReadOnly:
+            continue
+        bip = getattr(defn, "BuiltInParameter", None)
+        is_builtin = (bip is not None and bip != DB.BuiltInParameter.INVALID)
+        if is_builtin:
+            continue
+        targets[_param_lookup_key(param)] = param
+
+    for src in source_space.Parameters:
+        defn = src.Definition
+        if defn is None:
+            continue
+        bip = getattr(defn, "BuiltInParameter", None)
+        is_builtin = (bip is not None and bip != DB.BuiltInParameter.INVALID)
+        storage_str = str(src.StorageType)
+        if not logic.should_copy_parameter(src.IsReadOnly, src.HasValue, is_builtin, storage_str):
+            continue
+        dst = targets.get(_param_lookup_key(src))
+        if dst is None or dst.IsReadOnly or dst.StorageType != src.StorageType:
+            continue
+        try:
+            ok = False
+            if src.StorageType == DB.StorageType.String:
+                val = src.AsString()
+                if val is not None:
+                    ok = dst.Set(val)
+            elif src.StorageType == DB.StorageType.Integer:
+                ok = dst.Set(src.AsInteger())
+            elif src.StorageType == DB.StorageType.Double:
+                ok = dst.Set(src.AsDouble())
+            elif src.StorageType == DB.StorageType.ElementId:
+                ok = dst.Set(src.AsElementId())
+            if ok:
+                copied.append(logic.text_type(defn.Name))
+            else:
+                failed.append(logic.text_type(defn.Name))
+        except Exception as error:
+            failed.append(u"{} ({})".format(logic.text_type(defn.Name), error))
+    return copied, failed
+
+
 def set_text(space, built_in, value):
     parameter = space.get_Parameter(built_in)
     if parameter is None or parameter.IsReadOnly or not parameter.Set(value):
         raise UserError("Cannot set {} on space {}.".format(built_in, id_text(space.Id)))
 
 
-def update_space(space, room, level, schema, relocate=False, check_cancel=None):
+def update_space(space, room, level, schema, relocate=False, check_cancel=None, height=None):
     if space.Pinned:
-        raise UserError("Space {} became pinned.".format(id_text(space.Id)))
+        raise UserError("Space {} is pinned.".format(id_text(space.Id)))
     if id_text(space.LevelId) != room["level"]:
         raise UserError("Space base level does not match the planned target.")
     location = space.Location
@@ -513,6 +598,8 @@ def update_space(space, room, level, schema, relocate=False, check_cancel=None):
     if parameter_text(space, DB.BuiltInParameter.ROOM_NUMBER) != room["number"]:
         set_text(space, DB.BuiltInParameter.ROOM_NUMBER, room["number"])
     write_tracking(space, schema, [room["key"][0]], room["key"][2], room["key"])
+    if height is not None:
+        height_parameters(space, level, height)
 
 
 def verify_space(space, room, schema):
@@ -644,30 +731,91 @@ def run_transaction(doc, label, operation, regenerate=True):
             transaction.Dispose()
 
 
-OCCUPIED_PROBES_FT = (1.0, 4.0)
-
-
-def circuit_place(doc, level, phase, links, schema, check_cancel):
-    """Spaces-only equivalent of Place Spaces Automatically; no tag family or view needed."""
-    # PlanTopology needs a modifiable document, so this runs inside the level transaction.
+def circuit_place(doc, level, phase, links, schema, room_index, height, check_cancel):
+    """Place spaces only in empty enclosed circuits that have a single matching linked room."""
     circuits = list(doc.get_PlanTopology(level, phase).Circuits)
     phase_uid = logic.text_type(phase.UniqueId)
-    created, occupied = [], 0
+    level_id_str = id_text(level.Id)
+    created_map = {}
+    occupied = 0
+    skipped_unmatched = 0
+    ambiguous = 0
+
+    def place_room_at_uv(room, uv):
+        space = doc.Create.NewSpace(level, phase, uv)
+        if space is None:
+            return False
+        set_text(space, DB.BuiltInParameter.ROOM_NAME, room["name"])
+        set_text(space, DB.BuiltInParameter.ROOM_NUMBER, room["number"])
+        write_tracking(space, schema, [room["key"][0]], phase_uid, room["key"])
+        if height is not None:
+            try:
+                height_parameters(space, level, height)
+            except Exception as error:
+                logger.warning("Height set failed on new space {}: {}".format(
+                    id_text(space.Id), error))
+        created_map[room["key"]] = logic.text_type(space.UniqueId)
+        return True
+
     for circuit in circuits:
         check_cancel()
-        uv = circuit.GetPointInside()
+        if getattr(circuit, "Area", 1.0) <= 0:
+            continue
+        if getattr(circuit, "IsSpaceLocated", False):
+            occupied += 1
+            continue
+        try:
+            uv = circuit.GetPointInside()
+        except Exception as error:
+            skipped_unmatched += 1
+            logger.debug("Circuit GetPointInside skipped on {}: {}".format(
+                name(level), error))
+            continue
         if any(doc.GetSpaceAtPoint(DB.XYZ(uv.U, uv.V, level.ProjectElevation + dz), phase)
                is not None for dz in OCCUPIED_PROBES_FT):
             occupied += 1
             continue
-        space = doc.Create.NewSpace(level, phase, uv)
-        if space is None:
-            raise UserError("Revit did not create a space in an enclosed area.")
-        write_tracking(space, schema, links, phase_uid)
-        if source_tracking(space, schema, phase_uid) is None:
-            raise UserError("New space tracking did not persist.")
-        created.append(logic.text_type(space.UniqueId))
-    return created, occupied
+        matches = matching_rooms_at_xy(uv.U, uv.V, level_id_str, room_index, check_cancel)
+        if not matches:
+            skipped_unmatched += 1
+            continue
+        if len(matches) > 1:
+            ambiguous += 1
+            continue
+        room = matches[0]
+        if room["key"] in created_map:
+            occupied += 1
+            continue
+        try:
+            if not place_room_at_uv(room, uv):
+                skipped_unmatched += 1
+        except (Cancelled, BatchStop, RegenerationFailedException):
+            raise
+        except Exception as error:
+            skipped_unmatched += 1
+            logger.warning("Circuit space placement failed on {} ({} {}): {}".format(
+                name(level), room["number"], room["name"], error))
+
+    # Fallback: place at the architectural room's own LocationPoint for any valid room
+    # whose circuit had a degenerate GetPointInside() or wasn't hit by the circuit pass.
+    for group in room_index.get(level_id_str, ()):
+        for room in group["rooms"].values():
+            check_cancel()
+            if room["key"] in created_map or room["point"] is None:
+                continue
+            x, y, _ = room["point"]
+            if any(doc.GetSpaceAtPoint(DB.XYZ(x, y, level.ProjectElevation + dz), phase)
+                   is not None for dz in OCCUPIED_PROBES_FT):
+                continue
+            try:
+                place_room_at_uv(room, DB.UV(x, y))
+            except (Cancelled, BatchStop, RegenerationFailedException):
+                raise
+            except Exception as error:
+                logger.debug("Fallback placement skipped on {} ({} {}): {}".format(
+                    name(level), room["number"], room["name"], error))
+
+    return created_map, occupied, skipped_unmatched, ambiguous
 
 
 def isolated_item(doc, operation):
@@ -688,35 +836,64 @@ def isolated_item(doc, operation):
         transaction.Dispose()
 
 
-def process_operations(doc, operations, levels, schema, report, successful,
-                       replacements=False):
+def process_operations(doc, operations, levels, schema, report, dest_spaces,
+                       replacements=False, height=None):
     rows, matched = [], []
     cancelled = [False]
+
     def unchanged(op):
-        return (op["action"] == "update" and op["space"]["tracking"]["key"] == op["room"]["key"]
-                and op["space"]["name"] == op["room"]["name"]
-                and op["space"]["number"] == op["room"]["number"])
+        if op["action"] != "update":
+            return False
+        tracking = op["space"].get("tracking")
+        same_key = (tracking is not None and tracking.get("key") == op["room"]["key"])
+        return (same_key and not op.get("needs_meta") and not op.get("needs_height"))
+
     def batch():
-        with forms.ProgressBar(title="Batch naming / cleanup (Cancel keeps completed items)",
+        with forms.ProgressBar(title="Sync / cleanup spaces (Cancel keeps completed items)",
                                cancellable=True) as progress:
+            total = max(1, len(operations))
             for index, op in enumerate(operations):
-                progress.update_progress(index + 1, max(1, len(operations)))
-                if progress.cancelled:
-                    cancelled[0] = True
-                    break
+                tick(progress, index + 1, total)
                 action, space, room = op["action"], op["space"], op["room"]
-                if action in ("protected", "ambiguous"):
+                if action in ("protected", "ambiguous", "orphan_keep", "pinned"):
                     rows.append([action.upper(), space["id"], op["detail"]])
                     continue
                 if unchanged(op):
-                    rows.append(["UNCHANGED", space["id"], "Name/number/source already match"])
                     matched.append((room["key"], space["uid"]))
                     continue
                 if action == "replace":
-                    if not replacements or room["key"] not in successful:
-                        rows.append(["PROTECTED", space["id"], "Destination not completed; old ID retained"])
+                    dest_uid = dest_spaces.get(room["key"])
+                    if not replacements or not dest_uid:
+                        rows.append(["PROTECTED", space["id"],
+                                     "Destination space not present; old space retained"])
                         continue
-                    action = "delete"
+                    try:
+                        def replace_op():
+                            old_el = doc.GetElement(space["uid"])
+                            new_el = doc.GetElement(dest_uid)
+                            if old_el is None or old_el.Pinned:
+                                raise UserError("Old space is missing or pinned.")
+                            if new_el is None:
+                                raise UserError("Destination space is missing.")
+                            copied, failed_params = copy_custom_parameters(old_el, new_el)
+                            deleted = doc.Delete(old_el.Id)
+                            msg = "Transferred {} custom param(s) to {}; removed IDs: {}".format(
+                                len(copied), id_text(new_el.Id),
+                                ", ".join(id_text(identifier) for identifier in deleted))
+                            if failed_params:
+                                msg += " (failed params: {})".format(", ".join(failed_params))
+                            return msg
+                        detail = isolated_item(doc, replace_op)
+                        rows.append(["REPLACE COMMITTED", space["id"], detail])
+                    except Cancelled:
+                        cancelled[0] = True
+                        break
+                    except (BatchStop, RegenerationFailedException):
+                        raise
+                    except Exception as error:
+                        rows.append(["FAILED", space["id"], str(error)])
+                        logger.error("Space {}: {}".format(space["id"], error))
+                    continue
                 try:
                     def operation():
                         element = doc.GetElement(space["uid"])
@@ -727,7 +904,8 @@ def process_operations(doc, operations, levels, schema, report, successful,
                             return "Removed IDs: " + ", ".join(id_text(identifier) for identifier in deleted)
                         update_space(element, room, levels[room["level"]], schema,
                                      action == "relocate",
-                                     lambda: tick(progress, index + 1, len(operations)))
+                                     lambda: tick(progress, index + 1, total),
+                                     height=height)
                         verify_space(element, room, schema)
                         return u"{} / {}".format(room["number"], room["name"])
                     detail = isolated_item(doc, operation)
@@ -743,16 +921,17 @@ def process_operations(doc, operations, levels, schema, report, successful,
                     rows.append(["FAILED", space["id"], str(error)])
                     logger.error("Space {}: {}".format(space["id"], error))
         return matched
+
     if operations:
         try:
-            writes = any(op["action"] not in ("protected", "ambiguous") and not unchanged(op)
+            writes = any(op["action"] not in ("protected", "ambiguous", "orphan_keep", "pinned")
+                         and not unchanged(op)
                          and (op["action"] != "replace" or
-                              (replacements and op["room"]["key"] in successful))
+                              (replacements and op["room"]["key"] in dest_spaces))
                          for op in operations)
-            result, warnings = (run_transaction(doc, "Batch space naming / cleanup", batch)
+            result, warnings = (run_transaction(doc, "Sync / cleanup linked spaces", batch)
                                 if writes else (batch(), []))
         except Exception as error:
-            # Never label subtransactions committed if their containing stage failed.
             label = "STAGE NOT CONFIRMED" if isinstance(error, BatchStop) else "STAGE ROLLED BACK"
             report.extend([[label, row[1], row[2]] if "COMMITTED" in row[0] else row
                            for row in rows])
@@ -760,7 +939,8 @@ def process_operations(doc, operations, levels, schema, report, successful,
         report.extend(rows)
         for warning in warnings:
             report.append(["REVIT WARNING", "-", warning])
-        successful.update(key for key, uid in result)
+        for key, uid in result:
+            dest_spaces[key] = uid
     if cancelled[0]:
         raise Cancelled()
     return matched
@@ -782,114 +962,115 @@ def height_parameters(space, level, height):
             raise UserError("Revit rejected height parameter {}.".format(built_in))
 
 
-def height_measurement(space, doc, height):
-    base = doc.GetElement(space.LevelId)
-    upper_param = space.get_Parameter(DB.BuiltInParameter.ROOM_UPPER_LEVEL)
-    upper = doc.GetElement(upper_param.AsElementId()) if upper_param else None
-    lower_param = space.get_Parameter(DB.BuiltInParameter.ROOM_LOWER_OFFSET)
-    offset_param = space.get_Parameter(DB.BuiltInParameter.ROOM_UPPER_OFFSET)
-    if base is None or upper is None or lower_param is None or offset_param is None:
-        raise UserError("Cannot read actual height limits.")
-    lower, offset = lower_param.AsDouble(), offset_param.AsDouble()
-    actual = upper.ProjectElevation + offset - base.ProjectElevation - lower
-    detail = ("Requested {:.2f} mm; actual {:.2f} mm; base offset {:.2f} mm; "
-              "upper {} (elevation {:.2f} mm) / offset {:.2f} mm; "
-              "property LimitOffset {:.2f} mm").format(
-                  height * 304.8, actual * 304.8, lower * 304.8,
-                  name(upper), upper.ProjectElevation * 304.8, offset * 304.8,
-                  space.LimitOffset * 304.8)
-    return abs(actual - height) <= 0.1 / 304.8 and abs(lower) <= 0.1 / 304.8, detail
+def synchronize(doc, rooms, phase, selected, height, link_ids, report, replacements,
+                existing_operations, room_index, place_new=True):
+    levels = dict((id_text(level.Id), level) for level in selected)
+    schema = ensure_schema()
+    dest_spaces = {}
 
+    # 1. Update and relocate existing spaces in place (preserves IDs & all parameters).
+    update_ops = [op for op in existing_operations if op["action"] in ("update", "relocate")]
+    process_operations(doc, update_ops, levels, schema, report, dest_spaces,
+                       replacements=False, height=height)
 
-def batch_heights(doc, matched, levels, height, report):
-    rows, applied = [], []
-    cancelled = [False]
-    def batch():
-        with forms.ProgressBar(title="Batch space height settings", cancellable=True) as progress:
-            for index, (key, uid) in enumerate(matched):
-                progress.update_progress(index + 1, max(1, len(matched)))
-                if progress.cancelled:
-                    cancelled[0] = True
-                    break
+    # 2. Optionally place new spaces ONLY in empty circuits that have a linked architectural room.
+    if place_new:
+        with forms.ProgressBar(title="Place spaces in empty linked rooms - one commit per level",
+                               cancellable=True) as progress:
+            total = max(1, len(selected))
+            for index, level in enumerate(selected):
+                tick(progress, index + 1, total)
                 try:
-                    def operation():
-                        space = doc.GetElement(uid)
-                        if space is None or space.Pinned:
-                            raise UserError("Space missing or pinned.")
-                        height_parameters(space, levels[id_text(space.LevelId)], height)
-                    isolated_item(doc, operation)
-                    applied.append(uid)
-                except (BatchStop, RegenerationFailedException):
+                    (created_map, occupied, skipped_unmatched, ambiguous), warnings = run_transaction(
+                        doc, "Place linked spaces - " + name(level),
+                        lambda: circuit_place(doc, level, phase, link_ids, schema,
+                                              room_index, height,
+                                              lambda: tick(progress, index + 1, total)))
+                    dest_spaces.update(created_map)
+                    summary = ("{} new spaces placed & named; {} already occupied; "
+                               "{} non-room voids skipped").format(
+                                   len(created_map), occupied, skipped_unmatched)
+                    if ambiguous:
+                        summary += "; {} ambiguous circuits skipped".format(ambiguous)
+                    report.append(["PLACE COMMITTED", name(level), summary])
+                    report.extend(["REVIT WARNING", name(level), warning] for warning in warnings)
+                except (Cancelled, BatchStop):
                     raise
                 except Exception as error:
-                    rows.append(["HEIGHT FAILED", uid, str(error)])
-        return applied
-    if matched:
-        try:
-            applied, warnings = run_transaction(doc, "Batch space heights", batch)
-        except (BatchStop, Cancelled):
-            raise
-        except Exception as error:
-            report.append(["HEIGHT STAGE FAILED", "-", str(error)])
-            report.extend(rows)
-            return
-        report.extend(rows)
-        report.extend(["REVIT WARNING", "-", warning] for warning in warnings)
-        # Read once after the stage's single regeneration/commit; never undo naming/cleanup.
-        with forms.ProgressBar(title="Read back space heights", cancellable=True) as progress:
-            for index, uid in enumerate(applied):
-                tick(progress, index + 1, len(applied))
-                try:
-                    space = doc.GetElement(uid)
-                    ok, detail = height_measurement(space, doc, height)
-                    if not ok:
-                        logger.warning("Space {}: {}".format(uid, detail))
-                        report.append(["HEIGHT MISMATCH", id_text(space.Id), detail])
-                except RegenerationFailedException:
-                    raise BatchStop("Regeneration failure during height read-back; stop and review Revit.")
-                except Exception as error:
-                    report.append(["HEIGHT READ FAILED", uid, str(error)])
-        report.append(["HEIGHT SUMMARY", "-", "{} settings committed; mismatches listed separately".format(
-            len(applied))])
-    if cancelled[0]:
-        raise Cancelled()
+                    report.append(["PLACE FAILED", name(level), str(error)])
+                    logger.error("Place linked spaces: {}".format(error))
+
+    # 3. Clean up unmatched default 'Space' elements and perform confirmed level replacements
+    #    (transferring writable shared/project custom parameters before removing old spaces).
+    cleanup_ops = [op for op in existing_operations
+                   if op["action"] in ("delete", "replace")]
+    process_operations(doc, cleanup_ops, levels, schema, report, dest_spaces,
+                       replacements=replacements, height=height)
 
 
-def synchronize(doc, rooms, phase, selected, height, link_ids, report, replacements,
-                existing_operations=None):
-    levels = dict((id_text(level.Id), level) for level in selected)
-    phase_uid = logic.text_type(phase.UniqueId)
-    schema = ensure_schema()
-    successful = set()
-    # Only relocations precede placement. Naming occurs once, after placement.
-    existing = (existing_operations if existing_operations is not None else
-                audit_spaces(scan_spaces(doc, phase, report), rooms, link_ids, levels, phase_uid, report))
-    process_operations(doc, [op for op in existing if op["action"] == "relocate"],
-                       levels, schema, report, successful)
-    with forms.ProgressBar(title="Auto place spaces in enclosed areas - one commit per level",
-                           cancellable=True) as progress:
-        for index, level in enumerate(selected):
-            tick(progress, index + 1, len(selected))
-            try:
-                (created, occupied), warnings = run_transaction(
-                    doc, "Auto place spaces - " + name(level),
-                    lambda: circuit_place(doc, level, phase, link_ids, schema,
-                                          lambda: tick(progress, index + 1, len(selected))))
-                report.append(["PLACE COMMITTED", name(level),
-                               "{} new spaces; {} enclosed areas already had a space".format(
-                                   len(created), occupied)])
-                report.extend(["REVIT WARNING", name(level), warning] for warning in warnings)
-            except (Cancelled, BatchStop):
-                raise
-            except Exception as error:
-                report.append(["PLACE FAILED", name(level), str(error)])
-                logger.error("Auto place spaces: {}".format(error))
-    final = audit_spaces(scan_spaces(doc, phase, report), rooms, link_ids, levels, phase_uid, report)
-    named = process_operations(doc, [op for op in final if op["action"] in ("update", "relocate")],
-                               levels, schema, report, successful)
-    process_operations(doc, [op for op in final if op["action"] not in ("update", "relocate")],
-                       levels, schema, report, successful, replacements)
-    batch_heights(doc, named, levels, height, report)
+def print_audit_summary(output, operations, rooms, selected_ids, level_names):
+    ok_count = 0
+    actionable = []
+    matched_room_keys = set()
+    counts = {"ok": 0, "update": 0, "relocate": 0, "replace": 0,
+              "delete": 0, "orphan_keep": 0, "ambiguous": 0, "pinned": 0, "protected": 0}
+    for op in operations:
+        action = op["action"]
+        space = op["space"]
+        room = op["room"]
+        if room is not None and action in ("update", "relocate", "pinned"):
+            matched_room_keys.add(room["key"])
+        if action == "update" and not op.get("needs_meta") and not op.get("needs_height"):
+            counts["ok"] += 1
+            ok_count += 1
+            continue
+        counts[action] = counts.get(action, 0) + 1
+        current_label = u"{} / {}".format(space["number"], space["name"])
+        room_label = u"{} / {}".format(room["number"], room["name"]) if room else "-"
+        actionable.append([
+            action.upper(),
+            level_names.get(space["level"], space["level"]),
+            space["id"],
+            current_label,
+            room_label,
+            op["detail"],
+        ])
+
+    missing = logic.missing_rooms(rooms, matched_room_keys, selected_ids)
+
+    output.print_table(
+        table_data=[
+            ["Matched & up-to-date", str(counts["ok"])],
+            ["To update (name/number/height)", str(counts["update"])],
+            ["To relocate (same level)", str(counts["relocate"])],
+            ["To replace (level changed, custom params transferred)", str(counts["replace"])],
+            ["Default 'Space' to remove (no linked room)", str(counts["delete"])],
+            ["Custom-named unmatched spaces (kept for review)", str(counts["orphan_keep"])],
+            ["Ambiguous (multiple rooms)", str(counts["ambiguous"])],
+            ["Pinned (skipped)", str(counts["pinned"])],
+            ["Linked rooms missing a host space", str(len(missing))],
+        ],
+        columns=["Audit category", "Count"],
+    )
+
+    if actionable:
+        output.print_table(
+            table_data=actionable[:150],
+            columns=["Action", "Level", "Space ID", "Current space", "Linked room", "Detail"],
+        )
+        if len(actionable) > 150:
+            output.print_md("_...and {} more space items._".format(len(actionable) - 150))
+
+    if missing:
+        output.print_table(
+            table_data=[[level_names.get(r["level"], r["level"]), name(r["link"]),
+                         r["number"], r["name"]] for r in missing[:100]],
+            columns=["Host level", "Link", "Missing room number", "Missing room name"],
+        )
+        if len(missing) > 100:
+            output.print_md("_...and {} more linked rooms without a host space._".format(len(missing) - 100))
+
+    return counts, missing
 
 
 def main():
@@ -901,71 +1082,81 @@ def main():
     report = []
     try:
         mode, links, phase, all_levels, selected, height = choose_scope(doc)
-        if doc.IsReadOnly and not mode.startswith("Check only"):
-            raise UserError("The host project is read-only. Use Check only or open an editable project.")
+        if doc.IsReadOnly and mode != MODE_CHECK_ONLY:
+            raise UserError("The host project is read-only. Use Check Only or open an editable project.")
         selected_ids = set(id_text(level.Id) for level in selected)
-        output.print_md("## Linked space synchronization preview")
-        output.print_md(u"Host phase: **{}** | Height: **{:.0f} mm** | Levels: **{}**".format(
-            name(phase), height * 304.8, ", ".join(name(level) for level in selected)))
-        rooms = scan_rooms(doc, links, phase, all_levels, selected_ids, output)
+        level_names = dict((id_text(level.Id), name(level)) for level in selected)
+        output.print_md(u"## Sync Linked Spaces - {}".format(mode))
+        height_str = "{:.0f} mm".format(height * 304.8) if height is not None else "Check only"
+        output.print_md(u"Host phase: **{}** | Height: **{}** | Levels: **{}**".format(
+            name(phase), height_str, ", ".join(name(level) for level in selected)))
+
+        rooms = scan_rooms(doc, links, phase, all_levels, selected_ids, output, report)
+        room_index = room_query_index(rooms)
         link_ids = [logic.text_type(link.UniqueId) for link in links]
-        operations = audit_spaces(scan_spaces(doc, phase, report), rooms, link_ids,
-                                  selected_ids, logic.text_type(phase.UniqueId), report)
-        output.print_table(table_data=[
-            [op["action"].upper(), op["space"]["id"],
-             u"{} / {}".format(op["room"]["number"], op["room"]["name"]) if op["room"] else "-",
-             op["detail"]] for op in operations],
-            columns=["Existing automatic space action", "Space ID", "Architectural room", "Reason"])
-        if cleanup_blocked(rooms, selected_ids):
-            report.append(["CLEANUP WITHHELD", "-", "At least one source room is unreadable or skipped; "
-                           "other matched spaces can still be updated."])
-        if mode.startswith("Check only"):
-            output.print_md("Apply fills every empty enclosed area per selected level (like Place "
-                            "Spaces Automatically, without tags), then "
-                            "copies room names/numbers and removes unmatched tool-generated spaces. "
-                            "Manual spaces remain untouched. Creation counts require Revit placement.")
-            forms.alert("Check complete. No model changes made. Review the output preview.",
-                        title="Sync Linked Spaces")
+        spaces = scan_spaces(doc, phase, selected_ids, report)
+        operations = audit_spaces(spaces, rooms, link_ids, selected_ids,
+                                  logic.text_type(phase.UniqueId), report,
+                                  room_index=room_index, desired_height=height)
+        counts, missing = print_audit_summary(output, operations, rooms, selected_ids, level_names)
+
+        if mode == MODE_CHECK_ONLY:
+            forms.alert(
+                "Check complete (no model changes made).\n\n"
+                "Matched & OK: {}\n"
+                "Mismatched / to update: {}\n"
+                "Unmatched default 'Space' (cleanup candidates): {}\n"
+                "Unmatched custom-named (kept): {}\n"
+                "Linked rooms missing a host space: {}\n\n"
+                "See the output window for full details.".format(
+                    counts["ok"], counts["update"] + counts["relocate"],
+                    counts["delete"], counts["orphan_keep"], len(missing)),
+                title="Sync Linked Spaces - Check Only")
             return
-        replacements = any(op["action"] == "replace" for op in operations)
+
+        replacements = counts["replace"] > 0
         if replacements and not forms.alert(
-                "Some architectural rooms changed base level. Permit replacement of their "
-                "automatic spaces? IDs/tags/space-specific data are lost, but old spaces will "
-                "be removed only after destination spaces succeed. Include both levels.",
+                "{} tracked space(s) moved to a different host level.\n\n"
+                "Permit replacement? Writable shared/project custom instance parameters "
+                "will be transferred to the destination space before the old space is removed.".format(
+                    counts["replace"]),
                 title="Confirm level-change replacements", yes=True, no=True):
+            replacements = False
+
+        place_new = (mode == MODE_PLACE_SYNC)
+        action_summary = (
+            "Mode: {}\n"
+            "Levels: {}\n"
+            "Height: {:.0f} mm\n\n"
+            "- Update / relocate existing spaces in place (preserves IDs & all parameters): {}\n"
+            "- Remove unmatched default 'Space'-named spaces: {}\n"
+            "- Keep unmatched custom-named spaces untouched: {}\n"
+            "- Linked rooms currently without a space: {}{}\n\n"
+            "Proceed with model changes?".format(
+                mode, ", ".join(name(level) for level in selected), height * 304.8,
+                counts["update"] + counts["relocate"],
+                counts["delete"],
+                counts["orphan_keep"],
+                len(missing),
+                " (will place new spaces)" if place_new else " (will NOT create new spaces)")
+        )
+        if not forms.alert(action_summary, title="Confirm Sync Linked Spaces", yes=True, no=True):
             raise Cancelled()
-        if not forms.alert("Place spaces in every empty enclosed area of each selected level "
-                           "(no tags, no Space Tag family needed), then copy matching "
-                           "architectural names/numbers and set {:.0f} mm height?\n\n"
-                           "Remove only automatically generated/tracked spaces with no matching "
-                           "architectural room. Manual/untracked spaces are never updated or deleted. "
-                           "Deletion removes dependent tags/elements.\n\n"
-                           "Placement commits per level; names/cleanup/heights commit in batches. "
-                           "Errors/Cancel keep completed batches/items; "
-                           "unfinished automatic spaces may remain for the next run to finish. "
-                           "Review the preview first.".format(height * 304.8),
-                           title="Confirm space synchronization", yes=True, no=True):
-            raise Cancelled()
+
         synchronize(doc, rooms, phase, selected, height, link_ids, report, replacements,
-                    operations)
+                    operations, room_index, place_new=place_new)
         issues = sum(1 for row in report if "FAILED" in row[0]
-                     or row[0] in ("AMBIGUOUS", "HEIGHT MISMATCH", "CLEANUP WITHHELD"))
-        forms.alert("Finished with {} reported issues/skips. Successful steps are retained. "
-                    "See the output for each committed, skipped or failed step. Save/sync the host "
-                    "RVT and inspect spaces in Revit.".format(issues),
+                     or row[0] in ("AMBIGUOUS", "LINK SKIPPED"))
+        forms.alert("Finished with {} reported issues/skips. Review the output window for details.".format(issues),
                     title="Sync Linked Spaces")
     except Cancelled:
-        report.append(["CANCELLED", "-", "Stopped; completed levels/batches/items retained. "
-                       "Unfinished work can be completed on the next run."])
-        forms.alert("Cancelled. Earlier committed spaces/updates are retained. Rerun to finish "
-                    "matching and cleanup; manual spaces remain untouched.",
-                    title="Sync Linked Spaces")
+        report.append(["CANCELLED", "-", "Stopped; earlier committed steps are retained."])
+        forms.alert("Cancelled. Earlier committed steps are retained.", title="Sync Linked Spaces")
     except Exception as error:
         logger.error("Linked space synchronization failed:\n{}".format(traceback.format_exc()))
         report.append(["STOPPED", "-", str(error)])
-        forms.alert("Stopped: {}\n\nEarlier committed steps are retained; review the output and "
-                    "Revit model. Rerun Check only before continuing.".format(error),
-            title="Sync Linked Spaces")
+        forms.alert("Stopped: {}\n\nReview the output window for details.".format(error),
+                    title="Sync Linked Spaces")
     finally:
         if report:
             output.print_table(table_data=report, columns=["Result", "Level / Space ID", "Detail"])
