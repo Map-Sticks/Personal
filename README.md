@@ -187,6 +187,108 @@ and shortcut registration require live Revit validation.
 `Document Info` is a read-only pushbutton that reports the active document name
 and the number of selected elements in the pyRevit output window.
 
+`Sync Linked Spaces` (Spaces panel) does what **Place Spaces Automatically**
+does, **once per selected level** in one transaction: it reads Revit's enclosed
+plan areas (`Document.PlanTopology[level, phase].Circuits`) and creates a space
+(`NewSpace(level, phase, circuit.GetPointInside())`) in every area that has no
+space yet. **No Space Tag family, plan view or tags are needed** (Revit's bulk
+`NewSpaces2` API always tags and fails without a loaded Space Tag family). Choose architectural link instances, a host phase,
+active-view/one/selected/all host levels, and a positive height in millimetres.
+Revit's link phase map determines the source phase. Linked levels match transformed
+project elevations within 1 mm; unresolved/ambiguous levels require explicit host
+mapping or Skip. Selected link types must already have **Room Bounding** enabled.
+The button does not modify links or manufacture space separation boundaries.
+The mapping and excluded-room tables show the selected
+host levels only; elevation ambiguity on an unrelated level does not trigger a
+mapping prompt. Source-room counts are listed for each selected link/host level.
+
+The workflow is **relocate existing automatic spaces if needed → auto place
+per level → batch match/name/number → remove unmatched automatic spaces →
+separate height batch**.
+Existing tracked spaces update in place; failed updates do not delete their IDs.
+Enclosed areas that already contain a space (checked with `GetSpaceAtPoint`
+300 mm and 1200 mm above the level) are skipped, including manual spaces. Matching uses
+the linked document's phase-aware `GetRoomAtPoint` in transformed coordinates,
+usually one indexed lookup per link/level/space. Cached bounding boxes select
+additional interior-height probes when required; they never prove containment.
+Only placed/enclosed rooms with **both a nonblank name and number** qualify.
+Unique matches get the architectural name/number. A moved room's
+tracked space keeps its ID during same-level relocation. Geometry recovery is
+used when placement or relocation needs an interior source-room point, with API
+containment verification rather than assuming a bounding-box centre is valid.
+Overlapping/ambiguous rooms are reported and their spaces are retained.
+
+**Manually placed/untracked spaces are never updated, adopted or deleted.**
+Automatic spaces created by this button are stamped in RVT Extensible Storage
+before native placement commits, including those awaiting matching/cleanup after
+Cancel. Earlier versions' tracked spaces remain recognized. The native Revit API
+does not identify the creation origin of older untracked spaces, so those are also
+protected. Assigned tracking uses link-instance, room and host-phase UniqueIds,
+not mutable names/numbers. Save/sync the host RVT to persist it.
+Only automatically generated/tracked spaces in the selected link/phase/level
+scope with no matching placed, enclosed architectural room are deleted.
+Unselected/unloaded links, other phases and unselected levels are protected.
+A skipped or unreadable source room withholds cleanup, while other valid matches
+can still be updated.
+
+Placement has one checked transaction per level. Naming, cleanup and heights use
+**batch transactions**, with item subtransactions for ordinary failures.
+There is **no per-space regeneration or outer transaction commit**. Ordinary item
+failures are reported and other items continue. Cancel within a batch commits
+completed items; Cancel during placement rolls back only the current level.
+A failure at batch commit rolls back that batch and is reported truthfully.
+Previously committed stages remain, including when height handling fails.
+Rerun to finish pending automatic-space matching/cleanup. Undo is per batch/level.
+Commit status is checked using native transactions
+instead of wrappers that can swallow commit failures. Regeneration/corruption or
+pending failure handling stops further work safely; previously committed steps
+remain. Pending transactions are disposed only after Revit finishes its failure
+handling.
+
+Height is set through `ROOM_UPPER_LEVEL`, `ROOM_LOWER_OFFSET` and
+`ROOM_UPPER_OFFSET` in its own batch. After one regeneration/commit, the tool
+checks the actual vertical interval to **0.1 mm**, allowing equivalent upper-level
+representations. Height mismatches list requested/actual height and offsets;
+they never undo completed naming/cleanup. Revit's `LimitOffset` property is also
+reported to help diagnose discrepancies. The previous live error did not include
+measured values, so its exact runtime cause remains unverified.
+
+The native Space Naming UI command is interactive and not a synchronous scoped
+API. This tool copies the same name/number parameters in a batch instead of
+posting that global command, preserving selected-link scope and manual spaces.
+Earlier versions were slow because they used per-room creation, per-space
+transactions/regeneration, and repeated full room-containment scans.
+
+A base-level change requires separately confirmed replacement, losing the old
+ID/tags/space-specific data; the old space is removed **only after a corresponding
+destination space succeeds**. Include both levels. Unplaced correlated spaces
+require manual placement to preserve their IDs. All model work requires confirmation;
+deleting automatic spaces also removes dependent tags/elements. Room and space
+boundary outlines are not guaranteed identical: native Revit uses the host and
+linked room-bounding geometry.
+
+**Revit acceptance test:** reload pyRevit, then click **ETC PyTools > Spaces >
+Sync Linked Spaces** in a disposable host-model copy. Select one architectural
+link/phase/level and 3000 mm; check the preview, apply, and inspect space
+name/number, level, upper offset and boundaries. Run again: unchanged rooms must
+not get additional spaces. Rename/renumber/move a linked room, reload the link,
+and update: the host space ID and tags must survive same-level changes. Add and
+delete linked rooms; confirm only corresponding managed spaces are added/removed,
+not manual void spaces or spaces from unselected links/levels/phases. Move a room
+between levels; include both levels and test declining/accepting replacement.
+Test placement with **no Space Tag family loaded** (no prompt; no tags are
+created), that linked room-bounding walls split the enclosed areas exactly as the
+native button does, manual-space protection, blank room names/numbers,
+skipped mappings, overlapping links, unenclosed geometry,
+raised floors and rooms with reference points outside their actual volume,
+pinned/workshared spaces, a failed update after successful placement, Cancel
+mid-application (completed batches/items must remain), batch Undo, and save/reopen tracking.
+On LEVEL 4 at 3400 mm, time the run, inspect actual upper/base offsets and verify
+one `PLACE COMMITTED` result per level. Repeat on multiple levels. No 30-second runtime claim is made without live timing.
+Target: IronPython 2.7, pyRevit 4.8.x–6.x, Revit 2023–2025. Actual space movement,
+geometry/phase mapping, transaction commits, worksharing, dependency deletion and
+RVT persistence require live Revit validation.
+
 `List Sheets` is a read-only pushbutton that lists every sheet in the active
 project, sorted alphabetically by sheet number (case-insensitive). Its output
 table contains the sheet number, sheet name, and placeholder status, with a

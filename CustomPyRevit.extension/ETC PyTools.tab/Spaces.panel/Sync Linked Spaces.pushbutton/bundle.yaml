@@ -1,0 +1,13 @@
+title: Sync Linked Spaces
+tooltip: >-
+  Auto places spaces in every empty enclosed area, once per selected level (no
+  tags or Space Tag family needed), then batch name/number and remove automatic
+  spaces without a named/numbered room in selected links.
+  Choose phase, levels and height. Preview changes or check without editing.
+  Updates preserve IDs; confirmed level replacements are explicit.
+  Only automatic/tracked unmatched spaces are cleaned up; manual spaces are untouched.
+  Height is a separate checked batch. Completed batches/items survive Cancel
+  or ordinary item failures; failed stage commits are reported.
+author: Map-Sticks
+context: doc-project
+min_revit_version: 2023
