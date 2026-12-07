@@ -294,6 +294,17 @@ A side panel lists the electrical/low-voltage family instances inside the select
 (grouped by category and family type, with a "not in any space" view), and optional `Count:` columns
 give per-category quantities per row, replacing separate per-category schedules. All
 Revit reads and selection changes run through ExternalEvent; the window itself only uses cached data.
+The **Picked Spaces** tab lets you drag or click Spaces in the active view (Finish to accept, Esc to
+keep the previous set), then totals the modelled fixtures in them per Space and per family/type, with
+separate host and linked-model filters side by side for comparison. Linked fixtures are assigned
+strictly by the host Space volume, and anything outside, ambiguous or demolished is flagged instead
+of counted. Use **Columns...** in Summary and Instances to show or hide built-in fields and add
+instance or type parameters from the filtered scan. The same columns appear in the Excel tables.
+Summary shows **Varies** when counted instances in a group disagree. Manual widths stay in place
+as you switch Spaces or tabs within the window.
+The last-used columns return when you reopen Parameter Browser. **Column Presets...** saves or
+loads named layouts for both tabs without changing the filters or picked Spaces.
+Excel also includes unchanged overall totals, Per Space and Settings.
 Settings are stored in `%APPDATA%/pyRevit/ParameterBrowser.settings.json`.
 
 `Cable Tray Coordinator` (shown as **Tray Coordinator** in the Electrical panel) is a modeless
@@ -507,7 +518,8 @@ python -m unittest discover -s tests -p test_parameter_browser.py -v
 ```
 
 These tests cover settings, column resolution, scope and search filtering, value formatting,
-element-in-space indexing, grouping and count columns, XAML
+element-in-space indexing, grouping and count columns, picked-space set editing, strict
+point-in-space classification, host/link filters and aggregation, the Excel workbook, XAML
 handler wiring, and that selection and parameter reads only happen inside the ExternalEvent handler
 (with document and closed-window guards). Revit must still confirm the WPF window and API behaviour.
 

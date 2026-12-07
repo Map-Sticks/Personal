@@ -1,80 +1,184 @@
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Parameter Browser" Width="1400" Height="720" MinWidth="900" MinHeight="460"
+        Title="Parameter Browser" Width="1400" Height="760" MinWidth="900" MinHeight="460"
         WindowStartupLocation="CenterScreen" ShowInTaskbar="True">
     <DockPanel Margin="10">
-        <StackPanel DockPanel.Dock="Top">
-            <WrapPanel Margin="0,0,0,8">
-                <TextBlock Text="Source" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                <ComboBox x:Name="cmbSource" Width="120" SelectionChanged="source_changed" Margin="0,0,14,0"/>
-                <TextBlock Text="Scope" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                <ComboBox x:Name="cmbScope" Width="140" SelectionChanged="scope_changed" Margin="0,0,14,0"/>
-                <TextBlock x:Name="lblLevel" Text="Level" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                <ComboBox x:Name="cmbLevel" Width="180" SelectionChanged="level_changed" Margin="0,0,14,0"/>
-                <Button Content="Columns..." Click="choose_columns" Padding="12,4" Margin="0,0,6,0"
-                        ToolTip="Choose which parameters and 'Count:' columns are shown"/>
-                <Button Content="Refresh Selected" Click="refresh_selected_clicked" Padding="12,4"
-                        ToolTip="Refresh only the selected source and scope (level, current view, or whole project)"/>
-                <Button Content="Refresh All" Click="refresh_all_clicked" Padding="12,4" Margin="6,0,0,0"
-                        ToolTip="Re-read all Spaces, Rooms, and their elements across the whole project"/>
-            </WrapPanel>
-            <DockPanel Margin="0,0,0,8">
-                <Button DockPanel.Dock="Right" Content="Clear" Click="clear_clicked" Padding="12,4" Margin="6,0,0,0"/>
-                <TextBox x:Name="txtSearch" Height="30" VerticalContentAlignment="Center" FontSize="14"
-                         TextChanged="search_changed"
-                         ToolTip="Space-separated words; every word must appear in a visible column"/>
-            </DockPanel>
-        </StackPanel>
         <DockPanel DockPanel.Dock="Bottom" Margin="0,8,0,0">
-            <StackPanel Orientation="Horizontal" DockPanel.Dock="Right">
-                <Button Content="Select in Revit" Click="select_clicked" Padding="14,5" Margin="0,0,6,0"
-                        ToolTip="Select the highlighted rows in Revit"/>
-                <Button Content="Show / Zoom" Click="show_clicked" Padding="14,5" Margin="0,0,6,0"
-                        ToolTip="Select and show the highlighted rows in Revit"/>
-                <Button Content="Close" Click="close_clicked" Padding="14,5"/>
-            </StackPanel>
-            <StackPanel>
-                <TextBlock x:Name="lblCount" FontWeight="SemiBold"/>
-                <TextBlock x:Name="lblStatus" Foreground="#555555" TextWrapping="Wrap"/>
-            </StackPanel>
+            <Button DockPanel.Dock="Right" Content="Close" Click="close_clicked" Padding="14,5"/>
+            <TextBlock x:Name="lblStatus" Foreground="#555555" TextWrapping="Wrap" VerticalAlignment="Center"/>
         </DockPanel>
-        <Grid>
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*" MinWidth="300"/>
-                <ColumnDefinition Width="6"/>
-                <ColumnDefinition Width="380" MinWidth="220"/>
-            </Grid.ColumnDefinitions>
-            <DataGrid x:Name="grid" Grid.Column="0" AutoGenerateColumns="False" IsReadOnly="True"
-                      SelectionMode="Extended" SelectionUnit="FullRow" CanUserSortColumns="True"
-                      CanUserReorderColumns="True" CanUserResizeColumns="True"
-                      MouseDoubleClick="row_double_clicked" SelectionChanged="grid_selection_changed"
-                      EnableRowVirtualization="True" EnableColumnVirtualization="True"/>
-            <GridSplitter Grid.Column="1" Width="6" HorizontalAlignment="Stretch" ResizeBehavior="PreviousAndNext"/>
-            <DockPanel Grid.Column="2">
-                <StackPanel DockPanel.Dock="Top" Margin="0,0,0,6">
-                    <DockPanel>
-                        <Button DockPanel.Dock="Right" Content="Categories..." Click="choose_categories" Padding="10,3"
-                                ToolTip="Choose which categories are listed in this panel"/>
-                        <TextBlock Text="Elements in selection" FontWeight="SemiBold" VerticalAlignment="Center"/>
+        <TabControl>
+            <TabItem Header="Browse">
+                <DockPanel Margin="6">
+                    <StackPanel DockPanel.Dock="Top">
+                        <WrapPanel Margin="0,0,0,8">
+                            <TextBlock Text="Source" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                            <ComboBox x:Name="cmbSource" Width="120" SelectionChanged="source_changed" Margin="0,0,14,0"/>
+                            <TextBlock Text="Scope" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                            <ComboBox x:Name="cmbScope" Width="140" SelectionChanged="scope_changed" Margin="0,0,14,0"/>
+                            <TextBlock x:Name="lblLevel" Text="Level" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                            <ComboBox x:Name="cmbLevel" Width="180" SelectionChanged="level_changed" Margin="0,0,14,0"/>
+                            <Button Content="Columns..." Click="choose_columns" Padding="12,4" Margin="0,0,6,0"
+                                    ToolTip="Choose which parameters and 'Count:' columns are shown"/>
+                            <Button Content="Refresh Selected" Click="refresh_selected_clicked" Padding="12,4"
+                                    ToolTip="Refresh only the selected source and scope (level, current view, or whole project)"/>
+                            <Button Content="Refresh All" Click="refresh_all_clicked" Padding="12,4" Margin="6,0,0,0"
+                                    ToolTip="Re-read all Spaces, Rooms, and their elements across the whole project"/>
+                        </WrapPanel>
+                        <DockPanel Margin="0,0,0,8">
+                            <Button DockPanel.Dock="Right" Content="Clear" Click="clear_clicked" Padding="12,4" Margin="6,0,0,0"/>
+                            <TextBox x:Name="txtSearch" Height="30" VerticalContentAlignment="Center" FontSize="14"
+                                     TextChanged="search_changed"
+                                     ToolTip="Space-separated words; every word must appear in a visible column"/>
+                        </DockPanel>
+                    </StackPanel>
+                    <DockPanel DockPanel.Dock="Bottom" Margin="0,8,0,0">
+                        <StackPanel Orientation="Horizontal" DockPanel.Dock="Right">
+                            <Button Content="Select in Revit" Click="select_clicked" Padding="14,5" Margin="0,0,6,0"
+                                    ToolTip="Select the highlighted rows in Revit"/>
+                            <Button Content="Show / Zoom" Click="show_clicked" Padding="14,5"
+                                    ToolTip="Select and show the highlighted rows in Revit"/>
+                        </StackPanel>
+                        <TextBlock x:Name="lblCount" FontWeight="SemiBold" VerticalAlignment="Center"/>
                     </DockPanel>
-                    <DockPanel Margin="0,6,0,0">
-                        <Button DockPanel.Dock="Right" Content="Scan Unassigned" Click="scan_unassigned_clicked"
-                                Padding="8,3" Margin="8,0,0,0"
-                                ToolTip="Scan all content elements in the whole project for unassigned results"/>
-                        <CheckBox x:Name="chkUnassigned" Content="Show elements not in any Space/Room"
-                                  VerticalAlignment="Center"
-                                  Checked="unassigned_toggled" Unchecked="unassigned_toggled"/>
-                    </DockPanel>
-                    <TextBlock x:Name="lblContents" TextWrapping="Wrap" Foreground="#555555" Margin="0,6,0,0"/>
-                </StackPanel>
-                <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,6,0,0">
-                    <Button Content="Select in Revit" Click="contents_select_clicked" Padding="12,4" Margin="0,0,6,0"
-                            ToolTip="Select the highlighted node's elements (or all listed if none is highlighted)"/>
-                    <Button Content="Show / Zoom" Click="contents_show_clicked" Padding="12,4"
-                            ToolTip="Select and show the highlighted node's elements (or all listed)"/>
-                </StackPanel>
-                <TreeView x:Name="treeContents"/>
-            </DockPanel>
-        </Grid>
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" MinWidth="300"/>
+                            <ColumnDefinition Width="6"/>
+                            <ColumnDefinition Width="380" MinWidth="220"/>
+                        </Grid.ColumnDefinitions>
+                        <DataGrid x:Name="grid" Grid.Column="0" AutoGenerateColumns="False" IsReadOnly="True"
+                                  SelectionMode="Extended" SelectionUnit="FullRow" CanUserSortColumns="True"
+                                  CanUserReorderColumns="True" CanUserResizeColumns="True"
+                                  MouseDoubleClick="row_double_clicked" SelectionChanged="grid_selection_changed"
+                                  EnableRowVirtualization="True" EnableColumnVirtualization="True"/>
+                        <GridSplitter Grid.Column="1" Width="6" HorizontalAlignment="Stretch" ResizeBehavior="PreviousAndNext"/>
+                        <DockPanel Grid.Column="2">
+                            <StackPanel DockPanel.Dock="Top" Margin="0,0,0,6">
+                                <DockPanel>
+                                    <Button DockPanel.Dock="Right" Content="Categories..." Click="choose_categories" Padding="10,3"
+                                            ToolTip="Choose which categories are listed in this panel"/>
+                                    <TextBlock Text="Elements in selection" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                </DockPanel>
+                                <DockPanel Margin="0,6,0,0">
+                                    <Button DockPanel.Dock="Right" Content="Scan Unassigned" Click="scan_unassigned_clicked"
+                                            Padding="8,3" Margin="8,0,0,0"
+                                            ToolTip="Scan all content elements in the whole project for unassigned results"/>
+                                    <CheckBox x:Name="chkUnassigned" Content="Show elements not in any Space/Room"
+                                              VerticalAlignment="Center"
+                                              Checked="unassigned_toggled" Unchecked="unassigned_toggled"/>
+                                </DockPanel>
+                                <TextBlock x:Name="lblContents" TextWrapping="Wrap" Foreground="#555555" Margin="0,6,0,0"/>
+                            </StackPanel>
+                            <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,6,0,0">
+                                <Button Content="Select in Revit" Click="contents_select_clicked" Padding="12,4" Margin="0,0,6,0"
+                                        ToolTip="Select the highlighted node's elements (or all listed if none is highlighted)"/>
+                                <Button Content="Show / Zoom" Click="contents_show_clicked" Padding="12,4"
+                                        ToolTip="Select and show the highlighted node's elements (or all listed)"/>
+                            </StackPanel>
+                            <TreeView x:Name="treeContents"/>
+                        </DockPanel>
+                    </Grid>
+                </DockPanel>
+            </TabItem>
+            <TabItem Header="Picked Spaces">
+                <DockPanel Margin="6">
+                    <StackPanel DockPanel.Dock="Top">
+                        <WrapPanel Margin="0,0,0,6">
+                            <Button Content="Pick Spaces..." Click="pick_spaces_clicked" Padding="12,4" Margin="0,0,6,0" FontWeight="SemiBold"
+                                    ToolTip="Pick Spaces in the active view: click or drag (window/crossing), Ctrl/Shift to add/remove, then Finish. The current set starts selected. Esc keeps the previous set."/>
+                            <Button Content="Add Revit Selection" Click="pick_add_selection_clicked" Padding="12,4" Margin="0,0,6,0"
+                                    ToolTip="Add the Spaces currently selected in Revit to the picked set"/>
+                            <Button Content="Remove Highlighted" Click="pick_remove_clicked" Padding="12,4" Margin="0,0,6,0"
+                                    ToolTip="Remove the highlighted rows from the picked set"/>
+                            <Button Content="Clear" Click="pick_clear_clicked" Padding="12,4" Margin="0,0,18,0"/>
+                            <Button Content="Linked Models..." Click="pick_links_clicked" Padding="12,4" Margin="0,0,6,0"
+                                    ToolTip="Choose link instances whose fixtures are compared with the host model"/>
+                            <Button Content="Rescan" Click="pick_rescan_clicked" Padding="12,4" Margin="0,0,6,0"
+                                    ToolTip="Re-read the picked Spaces and the fixtures in them (use after model changes)"/>
+                            <Button Content="Column Presets..." Click="pick_column_presets_clicked" Padding="12,4" Margin="0,0,6,0"
+                                    ToolTip="Save, load or delete named column layouts for Summary and Instances"/>
+                            <Button Content="Export to Excel..." Click="pick_export_clicked" Padding="12,4"
+                                    ToolTip="Save Summary, Per Space, Instances and Settings sheets (.xlsx) from the results shown"/>
+                        </WrapPanel>
+                        <Grid Margin="0,0,0,6">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                            </Grid.RowDefinitions>
+                            <TextBlock Grid.Row="0" Grid.Column="0" Text="Host filter" Width="80" VerticalAlignment="Center"/>
+                            <Button Grid.Row="0" Grid.Column="1" Content="Categories..." Click="pick_host_categories_clicked"
+                                    Padding="10,3" Margin="0,0,6,0"/>
+                            <TextBox Grid.Row="0" Grid.Column="2" x:Name="txtPickHost" Height="26" VerticalContentAlignment="Center"
+                                     TextChanged="pick_filter_changed"
+                                     ToolTip="Words that must all appear in the category, family, type or mark (e.g. data outlet)"/>
+                            <TextBlock Grid.Row="1" Grid.Column="0" Text="Linked filter" Width="80" VerticalAlignment="Center" Margin="0,4,0,0"/>
+                            <Button Grid.Row="1" Grid.Column="1" Content="Categories..." Click="pick_link_categories_clicked"
+                                    Padding="10,3" Margin="0,4,6,0"/>
+                            <TextBox Grid.Row="1" Grid.Column="2" x:Name="txtPickLink" Height="26" VerticalContentAlignment="Center"
+                                     TextChanged="pick_filter_changed" Margin="0,4,0,0"
+                                     ToolTip="Separate filter for the linked model's fixtures (they may use different names)"/>
+                        </Grid>
+                        <TextBlock x:Name="lblPickFilters" Foreground="#555555" TextWrapping="Wrap"/>
+                        <DockPanel Margin="0,4,0,0">
+                            <CheckBox x:Name="chkPickHighlighted" DockPanel.Dock="Right" Content="Summary and Instances: highlighted Spaces only"
+                                      Checked="pick_subset_toggled" Unchecked="pick_subset_toggled" VerticalAlignment="Center"/>
+                            <TextBlock x:Name="lblPickTotals" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                        </DockPanel>
+                    </StackPanel>
+                    <Grid Margin="0,6,0,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" MinWidth="300"/>
+                            <ColumnDefinition Width="6"/>
+                            <ColumnDefinition Width="*" MinWidth="300"/>
+                        </Grid.ColumnDefinitions>
+                        <DockPanel Grid.Column="0">
+                            <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,6,0,0">
+                                <Button Content="Select Spaces" Click="pick_select_spaces_clicked" Padding="12,4" Margin="0,0,6,0"
+                                        ToolTip="Select the highlighted Spaces (or all picked Spaces) in Revit"/>
+                                <Button Content="Show / Zoom" Click="pick_show_spaces_clicked" Padding="12,4"/>
+                            </StackPanel>
+                            <DataGrid x:Name="gridPickSpaces" AutoGenerateColumns="False" IsReadOnly="True"
+                                      SelectionMode="Extended" SelectionUnit="FullRow" CanUserSortColumns="True"
+                                      SelectionChanged="pick_spaces_selection_changed"
+                                      EnableRowVirtualization="True" EnableColumnVirtualization="True"/>
+                        </DockPanel>
+                        <GridSplitter Grid.Column="1" Width="6" HorizontalAlignment="Stretch" ResizeBehavior="PreviousAndNext"/>
+                        <TabControl Grid.Column="2">
+                            <TabItem Header="Summary">
+                                <DockPanel>
+                                    <Button DockPanel.Dock="Top" HorizontalAlignment="Left" Content="Columns..."
+                                            Click="pick_summary_columns_clicked" Padding="12,4" Margin="0,0,0,6"
+                                            ToolTip="Choose which columns appear here and on the Summary sheet in Excel"/>
+                                    <DataGrid x:Name="gridPickSummary" AutoGenerateColumns="False" IsReadOnly="True"
+                                              SelectionMode="Extended" SelectionUnit="FullRow" CanUserSortColumns="True"
+                                              EnableRowVirtualization="True" EnableColumnVirtualization="True"/>
+                                </DockPanel>
+                            </TabItem>
+                            <TabItem Header="Instances">
+                                <DockPanel>
+                                    <Button DockPanel.Dock="Top" HorizontalAlignment="Left" Content="Columns..."
+                                            Click="pick_instance_columns_clicked" Padding="12,4" Margin="0,0,0,6"
+                                            ToolTip="Choose which columns appear here and on the Instances sheet in Excel"/>
+                                    <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,6,0,0">
+                                        <Button Content="Select in Revit" Click="pick_select_instances_clicked" Padding="12,4" Margin="0,0,6,0"
+                                                ToolTip="Select the highlighted host instances (linked instances cannot be selected by id)"/>
+                                        <Button Content="Show / Zoom" Click="pick_show_instances_clicked" Padding="12,4"/>
+                                    </StackPanel>
+                                    <DataGrid x:Name="gridPickInstances" AutoGenerateColumns="False" IsReadOnly="True"
+                                              SelectionMode="Extended" SelectionUnit="FullRow" CanUserSortColumns="True"
+                                              EnableRowVirtualization="True" EnableColumnVirtualization="True"/>
+                                </DockPanel>
+                            </TabItem>
+                        </TabControl>
+                    </Grid>
+                </DockPanel>
+            </TabItem>
+        </TabControl>
     </DockPanel>
 </Window>
