@@ -339,16 +339,19 @@ class XamlAndScriptWiringTests(unittest.TestCase):
 
         event_attrs = (
             "Click", "Checked", "Unchecked", "SelectionChanged", "TextChanged",
-            "MouseDoubleClick", "Sorting", "BeginningEdit", "CellEditEnding",
-            "Closed",
+            "MouseDoubleClick", "Sorting", "ColumnReordered", "BeginningEdit",
+            "CellEditEnding", "Closed",
         )
         pattern = re.compile(r'\b(?:' + "|".join(event_attrs) + r')="([^"]+)"')
         handlers = sorted(set(pattern.findall(xaml_text)))
         self.assertTrue(handlers, "Expected XAML event handlers to be discovered")
+        self.assertIn("grid_sorting", handlers)
+        self.assertIn("grid_column_reordered", handlers)
         missing = [h for h in handlers if h not in window_methods]
         self.assertEqual([], missing, "Missing handlers on UltimateBrowserWindow: {}".format(missing))
 
     def test_critical_wpf_and_ironpython_invariants(self):
+        import ast
         import re
 
         bundle_dir = Path(LIB_DIR).parent
@@ -362,9 +365,163 @@ class XamlAndScriptWiringTests(unittest.TestCase):
                             "Dispatcher.BeginInvoke must wrap callback in Action(...): {}".format(call))
 
         # Editing must never rely on DisplayIndex (breaks when user reorders columns).
-        self.assertNotIn("DisplayIndex", script_text)
+        tree = ast.parse(script_text)
+        methods = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef) and node.name == "UltimateBrowserWindow":
+                for item in node.body:
+                    if isinstance(item, ast.FunctionDef):
+                        methods[item.name] = item
+
+        for mname in ("_col_key_for_grid_column", "grid_beginning_edit", "grid_cell_edit_ending"):
+            self.assertIn(mname, methods)
+            attrs = [n.attr for n in ast.walk(methods[mname]) if isinstance(n, ast.Attribute)]
+            self.assertNotIn("DisplayIndex", attrs, "{} must not rely on DisplayIndex".format(mname))
+
         # CellEditEnding must ignore cancelled edits (Esc).
         self.assertIn("DataGridEditAction.Commit", script_text)
+
+        # Revit 2025 (.NET 8) hosts ListSortDirection in System.ComponentModel.TypeConverter.
+        self.assertIn('clr.AddReference("System")', script_text)
+        self.assertIn('clr.AddReference("System.ComponentModel.TypeConverter")', script_text)
+
+        # Startup must NEVER auto-load: self.initialising = False must come AFTER initial preset setup,
+        # and initial apply_preset_config must pass trigger_load=False.
+        init_src = ast.get_source_segment(script_text, methods["__init__"])
+        self.assertIsNotNone(init_src)
+        self.assertIn("self.has_loaded = False", init_src)
+        self.assertIn("trigger_load=False", init_src)
+        self.assertNotIn("trigger_load=True", init_src)
+        pos_apply = init_src.find("self.apply_preset_config(")
+        pos_init_false = init_src.rfind("self.initialising = False")
+        self.assertGreater(pos_apply, 0)
+        self.assertGreater(pos_init_false, pos_apply,
+                           "self.initialising = False must run after initial preset selection so startup never auto-loads")
+
+        # DocumentChanged and debounce tick must not trigger refreshes before the user's first explicit load.
+        for mname in ("on_document_changed", "on_debounce_tick"):
+            src = ast.get_source_segment(script_text, methods[mname])
+            self.assertIn("self.has_loaded", src, "{} must guard on self.has_loaded".format(mname))
+
+    def test_sort_memory_deterministic_and_grouped_sorting(self):
+        # Clicking a new column switches to ascending and remembers prior sort as tie-breaker.
+        col, asc, hist = query_engine.update_sort_state(u"Category", True, u"I:Mark", [])
+        self.assertEqual((u"I:Mark", True, [(u"Category", True)]), (col, asc, hist))
+        # Clicking same column toggles direction without losing secondary history.
+        col, asc, hist = query_engine.update_sort_state(col, asc, u"I:Mark", hist)
+        self.assertEqual((u"I:Mark", False, [(u"Category", True)]), (col, asc, hist))
+
+        # Deterministic tie-breaking keeps identical-value rows in stable order regardless of input shuffle.
+        r1 = _make_record(10, category="Doors", mark="A")
+        r2 = _make_record(20, category="Lighting Fixtures", mark="A")
+        r3 = _make_record(5, category="Lighting Fixtures", mark="A")
+        r4 = _make_record(30, category="Doors", mark="B")
+        s1 = query_engine.sort_records([r2, r4, r3, r1], u"I:Mark", ascending=True,
+                                       secondary_sorts=[(u"Category", True)])
+        s2 = query_engine.sort_records([r4, r1, r2, r3], u"I:Mark", ascending=True,
+                                       secondary_sorts=[(u"Category", True)])
+        self.assertEqual([r["id"] for r in s1], [r["id"] for r in s2])
+        # Mark A -> Doors (10), Lighting (5 then 20 by ID tie-breaker), then Mark B -> Doors (30)
+        self.assertEqual([10, 5, 20, 30], [r["id"] for r in s1])
+
+        # Grouped takeoff sorting by __COUNT__ and by column values.
+        groups = [
+            {"group_key": (u"Doors",), "count": 2, "values": {u"Category": u"Doors", u"I:Area": u"10 m2"}, "row_keys": []},
+            {"group_key": (u"Lights",), "count": 12, "values": {u"Category": u"Lights", u"I:Area": u"5 m2"}, "row_keys": []},
+            {"group_key": (u"Walls",), "count": 5, "values": {u"Category": u"Walls", u"I:Area": u"20 m2"}, "row_keys": []},
+        ]
+        by_cnt_desc = query_engine.sort_grouped_rows(groups, u"__COUNT__", ascending=False)
+        self.assertEqual([12, 5, 2], [g["count"] for g in by_cnt_desc])
+        by_area_asc = query_engine.sort_grouped_rows(groups, u"I:Area", ascending=True)
+        self.assertEqual([u"Lights", u"Doors", u"Walls"], [g["values"][u"Category"] for g in by_area_asc])
+
+    def test_settings_store_persists_column_widths_order_sort_and_bounds(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            settings_file = os.path.join(tmp, "settings.json")
+            sstore = preset_store.SettingsStore(filepath=settings_file)
+
+            # Missing file -> safe defaults
+            s = sstore.load()
+            self.assertIsNone(s["last_preset"])
+            self.assertEqual({}, s["global_column_widths"])
+
+            # Persist view memory for a built-in preset (widths, reordered columns, descending sort + history)
+            s = sstore.update_preset_view(
+                s,
+                u"Spaces & Rooms Schedule",
+                column_widths={u"I:Name": 285.4, u"I:Number": 110.0, u"UnrelatedCol": 999.0},
+                column_order=[u"I:Name", u"I:Number", u"Category"],
+                sort_column=u"I:Name",
+                sort_ascending=False,
+                sort_history=[(u"I:Number", True)],
+            )
+            s["window"] = {"width": 1680.0, "height": 940.0, "side_panel_width": 410.0}
+            sstore.save(s)
+
+            # Reload from disk and verify round-trip
+            loaded = sstore.load()
+            self.assertEqual(u"Spaces & Rooms Schedule", loaded["last_preset"])
+            self.assertEqual(285.4, loaded["global_column_widths"][u"I:Name"])
+            self.assertEqual(999.0, loaded["global_column_widths"][u"UnrelatedCol"])
+            # UnrelatedCol should NOT pollute the preset-specific widths dict
+            pv = loaded["preset_views"][u"Spaces & Rooms Schedule"]
+            self.assertNotIn(u"UnrelatedCol", pv["column_widths"])
+            self.assertEqual(u"I:Name", pv["sort_column"])
+            self.assertFalse(pv["sort_ascending"])
+            self.assertEqual([[u"I:Number", True]], pv["sort_history"])
+            self.assertEqual(1680.0, loaded["window"]["width"])
+
+            # Merge into preset: reorders existing columns without losing newly added ones
+            preset = preset_store.make_preset(
+                name=u"Spaces & Rooms Schedule",
+                columns=[u"Category", u"I:Number", u"I:Name", u"Level"],
+                sort_column=u"I:Number",
+                sort_ascending=True,
+            )
+            merged = preset_store.merge_view_into_state(preset, loaded)
+            self.assertEqual([u"I:Name", u"I:Number", u"Category", u"Level"], merged["columns"])
+            self.assertEqual(285.4, merged["column_widths"][u"I:Name"])
+            self.assertEqual(u"I:Name", merged["sort_column"])
+            self.assertFalse(merged["sort_ascending"])
+            self.assertEqual([(u"I:Number", True)], merged["sort_history"])
+
+            # Another preset inherits global column width memory for shared columns
+            other = preset_store.make_preset(
+                name=u"Another Schedule",
+                columns=[u"Category", u"I:Name"],
+                sort_column=u"Category",
+            )
+            merged_other = preset_store.merge_view_into_state(other, loaded)
+            self.assertEqual(285.4, merged_other["column_widths"][u"I:Name"])
+            self.assertEqual(u"Category", merged_other["sort_column"])
+
+            # Corrupted settings file falls back gracefully without raising
+            with open(settings_file, "w") as fp:
+                fp.write("{not valid json")
+            recovered = sstore.load()
+            self.assertEqual({}, recovered["preset_views"])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_preset_store_persists_column_widths_and_sort_history(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            pstore = preset_store.PresetStore(user_dir=tmp)
+            p = preset_store.make_preset(
+                name=u"Wide Columns Preset",
+                columns=[u"I:Mark", u"Family", u"Type"],
+                column_widths={u"I:Mark": 125.0, u"Family": 310.0, u"Bad": "NaN"},
+                sort_column=u"Family",
+                sort_ascending=False,
+                sort_history=[(u"I:Mark", True)],
+            )
+            pstore.save_preset(p)
+            reloaded = [x for x in pstore.list_presets() if x["name"] == u"Wide Columns Preset"][0]
+            self.assertEqual({u"I:Mark": 125.0, u"Family": 310.0}, reloaded["column_widths"])
+            self.assertEqual([[u"I:Mark", True]], reloaded["sort_history"])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
     def test_csv_fallback_export_writes_utf8_bom_csv(self):
         tmp = tempfile.mkdtemp()

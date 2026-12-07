@@ -239,14 +239,90 @@ def filter_records_by_query(records, query_text, col_keys, value_getter=None):
     return out
 
 
-def sort_records(records, sort_col_key, ascending=True, value_getter=None):
+def update_sort_state(current_col, current_asc, clicked_col, sort_history=None, max_history=3):
+    """Toggle or change active sort column while preserving recent secondary sort tie-breakers.
+
+    Returns (sort_col, sort_ascending, new_history) where new_history is a list of
+    (col_key, ascending) tuples ordered most-recent first.
+    """
+    clicked = state.to_text(clicked_col) if clicked_col else None
+    history = []
+    for item in (sort_history or []):
+        try:
+            ck, asc = item[0], bool(item[1])
+        except Exception:
+            continue
+        ck_txt = state.to_text(ck)
+        if ck_txt and ck_txt != clicked and ck_txt not in [h[0] for h in history]:
+            history.append((ck_txt, asc))
+
+    if not clicked:
+        return (current_col, bool(current_asc), history[:max_history])
+
+    if current_col == clicked:
+        return (clicked, not bool(current_asc), history[:max_history])
+
+    if current_col and current_col != clicked:
+        history = [(current_col, bool(current_asc))] + [h for h in history if h[0] != current_col]
+    return (clicked, True, history[:max_history])
+
+
+def _record_tie_key(rec):
+    return (
+        1 if rec.get("is_linked") else 0,
+        rec.get("id") if rec.get("id") is not None else -1,
+        state.to_text(rec.get("row_key", u"")),
+    )
+
+
+def sort_records(records, sort_col_key, ascending=True, value_getter=None, secondary_sorts=None):
+    """Sort records naturally with optional secondary tie-breakers and deterministic ID fallback."""
     if not sort_col_key:
         return list(records)
     getter = value_getter or state.record_value
+    # Deterministic base order so equal sort keys never reshuffle across refreshes.
+    ordered = sorted(records, key=_record_tie_key)
+    for sec_col, sec_asc in reversed(list(secondary_sorts or [])):
+        if not sec_col or sec_col == sort_col_key or sec_col == u"__COUNT__":
+            continue
+        ordered = sorted(
+            ordered,
+            key=lambda r, ck=sec_col: natural_sort_key(getter(r, ck)),
+            reverse=(not bool(sec_asc)),
+        )
     return sorted(
-        records,
+        ordered,
         key=lambda r: natural_sort_key(getter(r, sort_col_key)),
-        reverse=(not ascending),
+        reverse=(not bool(ascending)),
+    )
+
+
+def sort_grouped_rows(grouped_rows, sort_col_key, ascending=True, secondary_sorts=None):
+    """Sort grouped takeoff summary rows by Count or any displayed column, deterministically."""
+    if not sort_col_key:
+        return list(grouped_rows)
+
+    def _grp_key(grp, ck):
+        if ck == u"__COUNT__":
+            return [(0, float(grp.get("count", 0)))]
+        return natural_sort_key(grp.get("values", {}).get(ck, u""))
+
+    ordered = sorted(
+        grouped_rows,
+        key=lambda g: tuple(natural_sort_key(part) for part in (g.get("group_key") or ())),
+    )
+    for sec_col, sec_asc in reversed(list(secondary_sorts or [])):
+        if not sec_col or sec_col == sort_col_key:
+            continue
+        ordered = sorted(
+            ordered,
+            key=lambda g, ck=sec_col: _grp_key(g, ck),
+            reverse=(not bool(sec_asc)),
+        )
+    return sorted(
+        ordered,
+        key=lambda g: _grp_key(g, sort_col_key),
+        reverse=(not bool(ascending)),
     )
 
 

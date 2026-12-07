@@ -14,25 +14,34 @@ __doc__ = ("Ultimate modeless Revit Browser & Scheduler: universal search, multi
            "protected Excel export/import with 3-way diff, O(k) active refresh, and presets.")
 __persistentengine__ = True
 
+import json
 import os
 import time
 import traceback
 from functools import wraps
 
 import clr
+clr.AddReference("System")
+try:
+    clr.AddReference("System.ComponentModel.TypeConverter")
+except Exception:
+    pass
 clr.AddReference("System.Data")
 clr.AddReference("PresentationFramework")
 clr.AddReference("PresentationCore")
 clr.AddReference("WindowsBase")
 from System import Action, Int32, TimeSpan
 from System.Collections.Generic import List
+from System.ComponentModel import ListSortDirection
 from System.Data import DataTable
 from System.Windows import Clipboard, GridLength, GridUnitType, Visibility
 from System.Windows.Controls import (
     DataGridEditAction, DataGridLength, DataGridRow, DataGridTextColumn,
-    ItemsControl, TextBox, TreeViewItem,
+    ItemsControl, ScrollViewer, TextBox, TreeViewItem,
 )
+from System.Windows.Controls.Primitives import DragCompletedEventHandler, Thumb
 from System.Windows.Data import Binding
+from System.Windows.Media import VisualTreeHelper
 from System.Windows.Threading import DispatcherTimer
 
 from pyrevit import DB, UI, forms, revit, script
@@ -83,6 +92,7 @@ class UltimateBrowserWindow(forms.WPFWindow):
     def __init__(self, uiapp, doc, uidoc):
         self.initialising = True
         self.closed = False
+        self.has_loaded = False
         forms.WPFWindow.__init__(self, XAML_PATH, handle_esc=False)
 
         self.uiapp = uiapp
@@ -95,6 +105,9 @@ class UltimateBrowserWindow(forms.WPFWindow):
         self.doc_title = self.meta["doc_title"]
         self.store = preset_store.PresetStore()
         self.presets = self.store.list_presets()
+        self.settings_store = preset_store.SettingsStore()
+        self.settings = self.settings_store.load()
+        self._last_saved_snapshot = None
 
         self.records = []
         self.records_by_key = {}
@@ -109,18 +122,26 @@ class UltimateBrowserWindow(forms.WPFWindow):
         self.delta = state.DeltaTracker()
         self.table = None
         self.active_col_keys = []
+        self._grid_grouped_mode = None
+        self._force_rebuild_columns = False
         self._events_attached = False
         self._sync_sel_attached = False
 
-        # Active preset / schedule configuration
+        # Active preset / schedule configuration + persisted UI view memory
+        self.active_preset_name = None
         self.selected_categories = [u"Lighting Fixtures", u"Electrical Fixtures", u"Fire Alarm Devices"]
         self.selected_special_sources = []
         self.selected_space_ids = []
         self.columns = [u"Category", u"Family", u"Type", u"Level", u"I:Mark", u"Space", u"Edit Status"]
+        self.column_widths = dict(self.settings.get("global_column_widths") or {})
         self.group_by = [u"Category", u"Family", u"Type"]
         self.sort_column = u"Category"
         self.sort_ascending = True
+        self.sort_history = []
         self.protect_excel = True
+        self._saved_side_panel_width = 360.0
+
+        self._restore_window_bounds()
 
         # Debounce timer for O(k) active refresh (300 ms)
         self.debounce_timer = DispatcherTimer()
@@ -132,22 +153,60 @@ class UltimateBrowserWindow(forms.WPFWindow):
         for rm in state.REFRESH_MODES:
             self.cmbRefreshMode.Items.Add(rm)
 
-        self.populate_presets_dropdown()
+        initial_preset = self._choose_initial_preset()
+        self.populate_presets_dropdown(
+            select_name=initial_preset["name"] if initial_preset else None)
         self.cmbScope.SelectedItem = state.SCOPES[0]
         self.cmbRefreshMode.SelectedItem = state.REFRESH_MODES[0]
+
+        try:
+            self.grid.AddHandler(
+                Thumb.DragCompletedEvent,
+                DragCompletedEventHandler(self.grid_thumb_drag_completed),
+            )
+        except Exception:
+            logger.debug("Could not attach column resize handler:\n{}".format(traceback.format_exc()))
 
         self.Closed += self.on_closed
         self.attach_revit_events()
 
-        self.initialising = False
-        if self.presets:
-            self.cmbPreset.SelectedIndex = 0
-            self.apply_preset_config(self.presets[0], trigger_load=False)
+        if initial_preset is not None:
+            # Never auto-load on first open, even when the preset uses Live (Auto).
+            self.apply_preset_config(initial_preset, trigger_load=False)
         self.update_scope_controls()
         self.update_side_panel_visibility()
         self.update_staged_buttons()
+        self.initialising = False
         self.set_status(u"Ready on '{}'. Choose a Preset or Sources, then click Load / Refresh."
                         .format(self.doc_title))
+
+    def _choose_initial_preset(self):
+        if not self.presets:
+            return None
+        last_name = self.settings.get("last_preset")
+        if last_name:
+            for p in self.presets:
+                if p["name"] == last_name:
+                    return p
+        return self.presets[0]
+
+    def _restore_window_bounds(self):
+        win = self.settings.get("window") or {}
+        if "width" in win:
+            try:
+                self.Width = float(win["width"])
+            except Exception:
+                pass
+        if "height" in win:
+            try:
+                self.Height = float(win["height"])
+            except Exception:
+                pass
+        if "side_panel_width" in win:
+            try:
+                self._saved_side_panel_width = float(win["side_panel_width"])
+            except Exception:
+                pass
 
     # --- Revit event lifecycle (Active Refresh & Selection Sync) ----------------------------
     def attach_revit_events(self):
@@ -196,7 +255,7 @@ class UltimateBrowserWindow(forms.WPFWindow):
 
     def on_document_changed(self, sender, args):
         """Strictly O(k) set intersection — zero collectors or UI rebuilds here."""
-        if self.closed or not self.records:
+        if self.closed or not self.has_loaded or not self.records:
             return
         try:
             if self.doc is None or not self.doc.IsValidObject:
@@ -236,7 +295,7 @@ class UltimateBrowserWindow(forms.WPFWindow):
 
     def on_debounce_tick(self, sender, args):
         self.debounce_timer.Stop()
-        if self.closed:
+        if self.closed or not self.has_loaded:
             return
         if self.delta.storm_triggered:
             self._show_delta_badge()
@@ -389,10 +448,145 @@ class UltimateBrowserWindow(forms.WPFWindow):
 
     def update_side_panel_visibility(self):
         show = bool(self.chkShowSidePanel.IsChecked)
+        if not show:
+            try:
+                cur_w = float(self.colSidePanel.ActualWidth)
+                if cur_w == cur_w and cur_w >= 200.0:
+                    self._saved_side_panel_width = round(cur_w, 1)
+            except Exception:
+                pass
         self.sidePanel.Visibility = Visibility.Visible if show else Visibility.Collapsed
         self.splitter.Visibility = Visibility.Visible if show else Visibility.Collapsed
         self.colSplitter.Width = GridLength(6.0) if show else GridLength(0.0)
-        self.colSidePanel.Width = GridLength(360.0, GridUnitType.Pixel) if show else GridLength(0.0)
+        side_w = self._saved_side_panel_width if self._saved_side_panel_width >= 200.0 else 360.0
+        self.colSidePanel.Width = GridLength(side_w, GridUnitType.Pixel) if show else GridLength(0.0)
+
+    # --- UI Layout & Sort Memory ------------------------------------------------------------
+    def _read_column_width(self, col):
+        try:
+            aw = float(col.ActualWidth)
+            if aw == aw and aw >= preset_store.MIN_COL_WIDTH:
+                return round(aw, 1)
+        except Exception:
+            pass
+        try:
+            w = col.Width
+            if w.IsAbsolute:
+                dv = float(w.DisplayValue)
+                if dv == dv and dv >= preset_store.MIN_COL_WIDTH:
+                    return round(dv, 1)
+        except Exception:
+            pass
+        return None
+
+    def _capture_grid_layout(self):
+        """Capture user-resized column widths and dragged column order from live DataGrid."""
+        if self._force_rebuild_columns:
+            return False
+        if self.grid is None or self.grid.Columns is None or self.grid.Columns.Count == 0:
+            return False
+        changed = False
+        visual = []
+        for pos, col in enumerate(self.grid.Columns):
+            ck = self._col_key_for_grid_column(col)
+            if not ck:
+                continue
+            width = self._read_column_width(col)
+            if width is not None and self.column_widths.get(ck) != width:
+                self.column_widths[ck] = width
+                changed = True
+            try:
+                d_idx = int(col.DisplayIndex)
+                if d_idx < 0:
+                    d_idx = pos
+            except Exception:
+                d_idx = pos
+            visual.append((d_idx, pos, ck))
+        if visual:
+            visual.sort(key=lambda item: (item[0], item[1]))
+            ordered_cols = [ck for _d, _p, ck in visual if ck != u"__COUNT__"]
+            if ordered_cols and set(ordered_cols) == set(self.columns) and ordered_cols != self.columns:
+                self.columns = ordered_cols
+                changed = True
+        return changed
+
+    def _save_ui_memory(self, force=False):
+        """Persist column widths, column order, sort state, and window bounds to disk."""
+        if self.settings_store is None:
+            return
+        try:
+            self.settings = self.settings_store.update_preset_view(
+                self.settings,
+                self.active_preset_name,
+                column_widths=self.column_widths,
+                column_order=self.columns,
+                sort_column=self.sort_column,
+                sort_ascending=self.sort_ascending,
+                sort_history=self.sort_history,
+            )
+            win = dict(self.settings.get("window") or {})
+            try:
+                w = float(self.ActualWidth or self.Width)
+                h = float(self.ActualHeight or self.Height)
+                if w == w and w >= 640.0:
+                    win["width"] = round(w, 1)
+                if h == h and h >= 480.0:
+                    win["height"] = round(h, 1)
+            except Exception:
+                pass
+            try:
+                if self.chkShowSidePanel.IsChecked:
+                    sw = float(self.colSidePanel.ActualWidth)
+                    if sw == sw and sw >= 200.0:
+                        self._saved_side_panel_width = round(sw, 1)
+                if self._saved_side_panel_width >= 200.0:
+                    win["side_panel_width"] = round(self._saved_side_panel_width, 1)
+            except Exception:
+                pass
+            self.settings["window"] = win
+            snapshot = json.dumps(self.settings, sort_keys=True)
+            if force or snapshot != self._last_saved_snapshot:
+                self.settings_store.save(self.settings)
+                self._last_saved_snapshot = snapshot
+        except Exception:
+            logger.debug("Could not persist UI settings:\n{}".format(traceback.format_exc()))
+
+    def _find_scroll_viewer(self, element):
+        if element is None:
+            return None
+        try:
+            if isinstance(element, ScrollViewer):
+                return element
+            count = VisualTreeHelper.GetChildrenCount(element)
+            for idx in range(count):
+                child = VisualTreeHelper.GetChild(element, idx)
+                found = self._find_scroll_viewer(child)
+                if found is not None:
+                    return found
+        except Exception:
+            pass
+        return None
+
+    def _restore_scroll_offsets(self, v_offset, h_offset):
+        if self.closed:
+            return
+        sv = self._find_scroll_viewer(self.grid)
+        if sv is None:
+            return
+        try:
+            if v_offset is not None:
+                sv.ScrollToVerticalOffset(v_offset)
+            if h_offset is not None:
+                sv.ScrollToHorizontalOffset(h_offset)
+        except Exception:
+            pass
+
+    def _apply_sort_indicators(self):
+        """Show the active sort arrow on the matching column header (must run after ItemsSource bind)."""
+        direction = ListSortDirection.Ascending if self.sort_ascending else ListSortDirection.Descending
+        for col in self.grid.Columns:
+            ck = self._col_key_for_grid_column(col)
+            col.SortDirection = direction if (self.sort_column and ck == self.sort_column) else None
 
     # --- Presets ----------------------------------------------------------------------------
     def populate_presets_dropdown(self, select_name=None):
@@ -412,6 +606,12 @@ class UltimateBrowserWindow(forms.WPFWindow):
             self.initialising = was_init
 
     def current_as_preset(self, name):
+        self._capture_grid_layout()
+        used_widths = dict(
+            (ck, self.column_widths[ck])
+            for ck in ([u"__COUNT__"] + list(self.columns))
+            if ck in self.column_widths
+        )
         return preset_store.make_preset(
             name=name,
             categories=self.selected_categories,
@@ -424,9 +624,11 @@ class UltimateBrowserWindow(forms.WPFWindow):
             workset=self.current_scope_value() if self.current_scope() == u"Workset" else None,
             selected_space_ids=self.selected_space_ids,
             columns=self.columns,
+            column_widths=used_widths,
             query=self.txtSearch.Text or u"",
             sort_column=self.sort_column,
             sort_ascending=self.sort_ascending,
+            sort_history=self.sort_history,
             grouped_mode=bool(self.chkGrouped.IsChecked),
             group_by=self.group_by,
             show_contents_panel=bool(self.chkShowSidePanel.IsChecked),
@@ -435,19 +637,23 @@ class UltimateBrowserWindow(forms.WPFWindow):
         )
 
     def apply_preset_config(self, preset, trigger_load=True):
+        merged = preset_store.merge_view_into_state(preset, self.settings)
         was_init = self.initialising
         self.initialising = True
         try:
+            self.active_preset_name = preset.get("name")
             self.selected_categories = list(preset.get("categories") or [])
             self.selected_special_sources = list(preset.get("special_sources") or [])
             self.chkTypes.IsChecked = bool(preset.get("include_types"))
             self.chkLinks.IsChecked = bool(preset.get("include_links"))
             self.cmbScope.SelectedItem = preset.get("scope", state.SCOPES[0])
             self.selected_space_ids = list(preset.get("selected_space_ids") or [])
-            self.columns = list(preset.get("columns") or [u"Category", u"Family", u"Type", u"Level", u"I:Mark"])
+            self.columns = list(merged["columns"] or [u"Category", u"Family", u"Type", u"Level", u"I:Mark"])
+            self.column_widths.update(merged["column_widths"])
             self.txtSearch.Text = preset.get("query", u"")
-            self.sort_column = preset.get("sort_column")
-            self.sort_ascending = bool(preset.get("sort_ascending", True))
+            self.sort_column = merged["sort_column"]
+            self.sort_ascending = bool(merged["sort_ascending"])
+            self.sort_history = list(merged["sort_history"])
             self.chkGrouped.IsChecked = bool(preset.get("grouped_mode"))
             self.group_by = list(preset.get("group_by") or [u"Category", u"Family", u"Type"])
             self.chkShowSidePanel.IsChecked = bool(preset.get("show_contents_panel"))
@@ -457,6 +663,7 @@ class UltimateBrowserWindow(forms.WPFWindow):
             self.initialising = was_init
         self.update_scope_controls()
         self.update_side_panel_visibility()
+        self._force_rebuild_columns = True
         if trigger_load:
             self.run_in_revit("Load preset", self.load_from_revit)
 
@@ -492,6 +699,7 @@ class UltimateBrowserWindow(forms.WPFWindow):
         self.available_columns = available
         self.contents_by_spatial = contents
         self.staged.clear()
+        self.has_loaded = True
         self.btnApplyDelta.Visibility = Visibility.Collapsed
 
         watch_types = any(state.is_type_param_key(ck) for ck in self.columns)
@@ -608,8 +816,10 @@ class UltimateBrowserWindow(forms.WPFWindow):
         res = adapter.apply_parameter_changes(doc, edits)
         self.staged.clear()
         self.update_staged_buttons()
-        # Re-read only affected elements
+        # Re-read only affected elements (expand edited Type IDs across all instances)
         for eid in res["affected_ids"]:
+            if eid in self.delta.tracked_type_ids:
+                self.delta.pending_type_modified.add(eid)
             self.delta.pending_modified.add(eid)
         self.apply_delta_from_revit(uiapp)
         msg = u"Applied {} edit(s) in one undoable transaction.".format(res["applied"])
@@ -709,6 +919,8 @@ class UltimateBrowserWindow(forms.WPFWindow):
         res = adapter.apply_parameter_changes(
             doc, ready, tx_name=state.TX_PREFIX + u" Excel Import")
         for eid in res["affected_ids"]:
+            if eid in self.delta.tracked_type_ids:
+                self.delta.pending_type_modified.add(eid)
             self.delta.pending_modified.add(eid)
         self.apply_delta_from_revit(uiapp)
         msg = u"Excel import applied {} change(s); skipped {} blocked and {} conflict(s).".format(
@@ -759,7 +971,58 @@ class UltimateBrowserWindow(forms.WPFWindow):
             self.set_status(u"Selected {} element(s) in Revit.".format(ids.Count))
 
     # --- Cached UI rendering (no Revit API calls) -------------------------------------------
+    def _capture_selection_keys(self):
+        selected_row_keys = set()
+        selected_group_keys = set()
+        if self.grid is None or self.grid.SelectedItems is None:
+            return selected_row_keys, selected_group_keys
+        for item in self.grid.SelectedItems:
+            try:
+                key = state.to_text(item.Row[state.ID_COLUMN])
+                if key.startswith(u"G:"):
+                    idx = int(key[2:])
+                    if 0 <= idx < len(self.grouped_rows):
+                        selected_group_keys.add(self.grouped_rows[idx]["group_key"])
+                else:
+                    selected_row_keys.add(key)
+            except Exception:
+                continue
+        return selected_row_keys, selected_group_keys
+
+    def _restore_selection_keys(self, selected_row_keys, selected_group_keys, grouped_mode):
+        if not selected_row_keys and not selected_group_keys:
+            return
+        was_init = self.initialising
+        self.initialising = True
+        try:
+            self.grid.SelectedItems.Clear()
+            for item in self.grid.Items:
+                try:
+                    key = state.to_text(item.Row[state.ID_COLUMN])
+                except Exception:
+                    continue
+                if grouped_mode:
+                    if key.startswith(u"G:"):
+                        idx = int(key[2:])
+                        if 0 <= idx < len(self.grouped_rows):
+                            if self.grouped_rows[idx]["group_key"] in selected_group_keys:
+                                self.grid.SelectedItems.Add(item)
+                else:
+                    if key in selected_row_keys:
+                        self.grid.SelectedItems.Add(item)
+        except Exception:
+            pass
+        finally:
+            self.initialising = was_init
+
     def rebuild_grid(self):
+        # Preserve live column widths, visual column order, selection, and scroll position.
+        self._capture_grid_layout()
+        selected_row_keys, selected_group_keys = self._capture_selection_keys()
+        sv = self._find_scroll_viewer(self.grid)
+        v_offset = sv.VerticalOffset if sv is not None else None
+        h_offset = sv.HorizontalOffset if sv is not None else None
+
         scope = self.current_scope()
         scoped = query_engine.filter_records_by_scope(
             self.records, scope,
@@ -770,36 +1033,51 @@ class UltimateBrowserWindow(forms.WPFWindow):
         )
         filtered = query_engine.filter_records_by_query(
             scoped, self.txtSearch.Text or u"", self.columns, value_getter=self.effective_value)
-        ordered = query_engine.sort_records(
-            filtered, self.sort_column, ascending=self.sort_ascending, value_getter=self.effective_value)
-        self.displayed_records = ordered
 
         grouped_mode = bool(self.chkGrouped.IsChecked)
+        record_sort_col = None if (grouped_mode and self.sort_column == u"__COUNT__") else self.sort_column
+        ordered = query_engine.sort_records(
+            filtered, record_sort_col, ascending=self.sort_ascending,
+            value_getter=self.effective_value, secondary_sorts=self.sort_history)
+        self.displayed_records = ordered
+
+        display_cols = ([u"__COUNT__"] + list(self.columns)) if grouped_mode else list(self.columns)
+        can_reuse_columns = (
+            not self._force_rebuild_columns
+            and self._grid_grouped_mode == grouped_mode
+            and self.grid.Columns.Count == len(display_cols)
+            and len(self.active_col_keys) == len(display_cols)
+            and set(self.active_col_keys) == set(display_cols)
+        )
+        # Keep existing C0..Cn binding slots intact when reusing live DataGrid columns
+        # so user-dragged DisplayIndex and pixel Widths survive untouched.
+        table_cols = list(self.active_col_keys) if can_reuse_columns else list(display_cols)
+
         table = DataTable("Schedule")
         table.Columns.Add(state.ID_COLUMN)
 
         if grouped_mode:
-            self.grouped_rows = query_engine.build_grouped_takeoff(
+            raw_groups = query_engine.build_grouped_takeoff(
                 ordered, self.columns, self.group_by, value_getter=self.effective_value)
-            display_cols = [u"__COUNT__"] + list(self.columns)
-            self.active_col_keys = display_cols
-            table.Columns.Add("C0", clr.GetClrType(Int32))
-            for idx in range(1, len(display_cols)):
-                table.Columns.Add("C{}".format(idx))
+            self.grouped_rows = query_engine.sort_grouped_rows(
+                raw_groups, self.sort_column, ascending=self.sort_ascending,
+                secondary_sorts=self.sort_history)
+            for idx, ck in enumerate(table_cols):
+                if ck == u"__COUNT__":
+                    table.Columns.Add("C{}".format(idx), clr.GetClrType(Int32))
+                else:
+                    table.Columns.Add("C{}".format(idx))
             table.BeginLoadData()
             for r_i, grp in enumerate(self.grouped_rows):
                 row = table.NewRow()
                 row[state.ID_COLUMN] = u"G:{}".format(r_i)
-                row["C0"] = grp["count"]
-                for idx, ck in enumerate(self.columns, start=1):
-                    row["C{}".format(idx)] = grp["values"].get(ck, u"")
+                for idx, ck in enumerate(table_cols):
+                    row["C{}".format(idx)] = grp["count"] if ck == u"__COUNT__" else grp["values"].get(ck, u"")
                 table.Rows.Add(row)
             table.EndLoadData()
         else:
             self.grouped_rows = []
-            display_cols = list(self.columns)
-            self.active_col_keys = display_cols
-            for idx, ck in enumerate(display_cols):
+            for idx, ck in enumerate(table_cols):
                 if state.is_count_key(ck):
                     table.Columns.Add("C{}".format(idx), clr.GetClrType(Int32))
                 else:
@@ -808,25 +1086,36 @@ class UltimateBrowserWindow(forms.WPFWindow):
             for rec in ordered:
                 row = table.NewRow()
                 row[state.ID_COLUMN] = rec["row_key"]
-                for idx, ck in enumerate(display_cols):
+                for idx, ck in enumerate(table_cols):
                     row["C{}".format(idx)] = self.effective_value(rec, ck)
                 table.Rows.Add(row)
             table.EndLoadData()
 
-        self.grid.ItemsSource = None
-        self.grid.Columns.Clear()
-        for idx, ck in enumerate(display_cols):
-            col = DataGridTextColumn()
-            col.Header = u"Count" if ck == u"__COUNT__" else state.column_display_label(ck)
-            col.Binding = Binding("C{}".format(idx))
-            col.SortMemberPath = "C{}".format(idx)
-            col.MinWidth = 65.0
-            col.Width = DataGridLength(90.0 if ck == u"__COUNT__" else 150.0)
-            col.IsReadOnly = grouped_mode or (ck == u"__COUNT__") or state.is_pseudo_key(ck) or state.is_count_key(ck)
-            self.grid.Columns.Add(col)
+        if not can_reuse_columns:
+            self.active_col_keys = list(table_cols)
+            self._grid_grouped_mode = grouped_mode
+            self._force_rebuild_columns = False
+            self.grid.ItemsSource = None
+            self.grid.Columns.Clear()
+            for idx, ck in enumerate(table_cols):
+                col = DataGridTextColumn()
+                col.Header = u"Count" if ck == u"__COUNT__" else state.column_display_label(ck)
+                col.Binding = Binding("C{}".format(idx))
+                col.SortMemberPath = "C{}".format(idx)
+                col.MinWidth = 65.0
+                default_w = 90.0 if ck == u"__COUNT__" else 150.0
+                saved_w = self.column_widths.get(ck, default_w)
+                col.Width = DataGridLength(float(saved_w))
+                col.IsReadOnly = grouped_mode or (ck == u"__COUNT__") or state.is_pseudo_key(ck) or state.is_count_key(ck)
+                self.grid.Columns.Add(col)
 
         self.table = table
         self.grid.ItemsSource = table.DefaultView
+        # Re-apply SortDirection AFTER setting ItemsSource (WPF clears it on rebind).
+        self._apply_sort_indicators()
+        self._restore_selection_keys(selected_row_keys, selected_group_keys, grouped_mode)
+        if v_offset is not None or h_offset is not None:
+            self.Dispatcher.BeginInvoke(Action(lambda v=v_offset, h=h_offset: self._restore_scroll_offsets(v, h)))
 
         totals = query_engine.compute_grand_totals(ordered, self.columns, value_getter=self.effective_value)
         sum_parts = [u"{}: {}".format(state.column_display_label(k), v)
@@ -839,6 +1128,7 @@ class UltimateBrowserWindow(forms.WPFWindow):
         else:
             self.lblCount.Text = u"{} shown / {} loaded".format(len(ordered), len(self.records))
         self.update_side_panel()
+        self._save_ui_memory()
 
     def selected_records(self):
         out = []
@@ -894,12 +1184,46 @@ class UltimateBrowserWindow(forms.WPFWindow):
 
     # --- WPF Event Handlers (matched to UI.xaml) --------------------------------------------
     @ui_handler
+    def grid_sorting(self, sender, args):
+        """Handle header clicks so sort column/direction persist across edits, refreshes, and sessions."""
+        args.Handled = True
+        col_key = self._col_key_for_grid_column(args.Column)
+        if not col_key:
+            return
+        self.sort_column, self.sort_ascending, self.sort_history = query_engine.update_sort_state(
+            self.sort_column, self.sort_ascending, col_key, self.sort_history)
+        self.rebuild_grid()
+        lbl = u"Count" if col_key == u"__COUNT__" else state.column_display_label(col_key)
+        self.set_status(u"Sorted by {} ({}).".format(lbl, u"Asc" if self.sort_ascending else u"Desc"))
+
+    @ui_handler
+    def grid_column_reordered(self, sender, args):
+        if self.initialising:
+            return
+        if self._capture_grid_layout():
+            self._save_ui_memory()
+
+    @ui_handler
+    def grid_thumb_drag_completed(self, sender, args):
+        if self.initialising:
+            return
+        if self._capture_grid_layout():
+            self._save_ui_memory()
+
+    @ui_handler
     def preset_changed(self, sender, args):
         if self.initialising:
             return
+        self._capture_grid_layout()
+        self._save_ui_memory()
         idx = self.cmbPreset.SelectedIndex
         if 0 <= idx < len(self.presets):
-            self.apply_preset_config(self.presets[idx], trigger_load=True)
+            chosen = self.presets[idx]
+            self.apply_preset_config(chosen, trigger_load=self.has_loaded)
+            self._save_ui_memory()
+            if not self.has_loaded:
+                self.set_status(u"Preset '{}' selected. Click Load / Refresh to load."
+                                .format(chosen["name"]))
 
     @ui_handler
     def preset_save_clicked(self, sender, args):
@@ -911,9 +1235,11 @@ class UltimateBrowserWindow(forms.WPFWindow):
         if not name or not name.strip():
             return
         saved = self.store.save_preset(self.current_as_preset(name.strip()))
+        self.active_preset_name = saved["name"]
+        self._save_ui_memory(force=True)
         self.presets = self.store.list_presets()
         self.populate_presets_dropdown(select_name=saved["name"])
-        self.set_status(u"Saved preset '{}'.".format(saved["name"]))
+        self.set_status(u"Saved preset '{}' (including column sizes and sort).".format(saved["name"]))
 
     @ui_handler
     def preset_manage_clicked(self, sender, args):
@@ -944,7 +1270,8 @@ class UltimateBrowserWindow(forms.WPFWindow):
                 imported = self.store.import_preset(path)
                 self.presets = self.store.list_presets()
                 self.populate_presets_dropdown(select_name=imported["name"])
-                self.apply_preset_config(imported, trigger_load=True)
+                self.apply_preset_config(imported, trigger_load=self.has_loaded)
+                self._save_ui_memory()
 
     @ui_handler
     def choose_sources_clicked(self, sender, args):
@@ -973,6 +1300,7 @@ class UltimateBrowserWindow(forms.WPFWindow):
 
     @ui_handler
     def choose_columns_clicked(self, sender, args):
+        self._capture_grid_layout()
         chosen_set = set(self.columns)
         ordered_avail = list(self.columns) + [c for c in self.available_columns if c not in chosen_set]
         items = [
@@ -987,7 +1315,11 @@ class UltimateBrowserWindow(forms.WPFWindow):
         if not picked:
             return
         self.columns = [label_to_key[state.to_text(lbl)] for lbl in picked if state.to_text(lbl) in label_to_key]
-        self.run_in_revit("Load columns", self.load_from_revit)
+        self._save_ui_memory()
+        if self.has_loaded:
+            self.run_in_revit("Load columns", self.load_from_revit)
+        else:
+            self.set_status(u"Updated columns ({}). Click Load / Refresh to load.".format(len(self.columns)))
 
     @ui_handler
     def pick_spaces_clicked(self, sender, args):
@@ -1005,7 +1337,8 @@ class UltimateBrowserWindow(forms.WPFWindow):
         if picked is None:
             return
         self.selected_space_ids = [label_to_id[state.to_text(p)] for p in picked if state.to_text(p) in label_to_id]
-        self.rebuild_grid()
+        if self.has_loaded:
+            self.rebuild_grid()
         self.set_status(u"Filtered to {} selected Space(s)/Room(s).".format(len(self.selected_space_ids)))
 
     @ui_handler
@@ -1013,6 +1346,8 @@ class UltimateBrowserWindow(forms.WPFWindow):
         if self.initialising:
             return
         self.update_scope_controls()
+        if not self.has_loaded:
+            return
         if self.current_scope() == u"Active View":
             self.run_in_revit("Load active view", self.load_from_revit)
         else:
@@ -1020,7 +1355,7 @@ class UltimateBrowserWindow(forms.WPFWindow):
 
     @ui_handler
     def scope_value_changed(self, sender, args):
-        if not self.initialising:
+        if not self.initialising and self.has_loaded:
             self.rebuild_grid()
 
     @ui_handler
@@ -1038,7 +1373,7 @@ class UltimateBrowserWindow(forms.WPFWindow):
 
     @ui_handler
     def search_changed(self, sender, args):
-        if not self.initialising:
+        if not self.initialising and self.has_loaded:
             self.rebuild_grid()
 
     @ui_handler
@@ -1047,7 +1382,7 @@ class UltimateBrowserWindow(forms.WPFWindow):
 
     @ui_handler
     def grouped_toggled(self, sender, args):
-        if not self.initialising:
+        if not self.initialising and self.has_loaded:
             self.rebuild_grid()
 
     @ui_handler
@@ -1064,7 +1399,8 @@ class UltimateBrowserWindow(forms.WPFWindow):
         if picked:
             self.group_by = [label_to_key[state.to_text(p)] for p in picked if state.to_text(p) in label_to_key]
             self.chkGrouped.IsChecked = True
-            self.rebuild_grid()
+            if self.has_loaded:
+                self.rebuild_grid()
 
     @ui_handler
     def sync_selection_toggled(self, sender, args):
@@ -1075,7 +1411,7 @@ class UltimateBrowserWindow(forms.WPFWindow):
     def side_panel_toggled(self, sender, args):
         if not self.initialising:
             self.update_side_panel_visibility()
-            if self.chkShowSidePanel.IsChecked and not self.contents_by_spatial:
+            if self.chkShowSidePanel.IsChecked and self.has_loaded and not self.contents_by_spatial:
                 self.run_in_revit("Load spatial contents", self.load_from_revit)
             else:
                 self.update_side_panel()
@@ -1347,6 +1683,11 @@ class UltimateBrowserWindow(forms.WPFWindow):
 
     def on_closed(self, sender, args):
         global WINDOW
+        try:
+            self._capture_grid_layout()
+            self._save_ui_memory(force=True)
+        except Exception:
+            pass
         self.closed = True
         try:
             self.debounce_timer.Stop()

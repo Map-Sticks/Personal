@@ -14,6 +14,9 @@ import time
 import browser_state as state
 
 SCHEMA_VERSION = 1
+MIN_COL_WIDTH = 40.0
+MAX_COL_WIDTH = 2000.0
+MAX_SORT_HISTORY = 3
 
 
 def default_presets_dir():
@@ -26,6 +29,73 @@ def default_settings_path():
     return os.path.join(base, "pyRevit", "RevitBrowserScheduler.settings.json")
 
 
+def sanitize_column_widths(widths):
+    """Return a clean dict of {col_key: float} with valid positive pixel widths."""
+    clean = {}
+    if not isinstance(widths, dict):
+        return clean
+    for k, v in widths.items():
+        key = state.to_text(k).strip()
+        if not key:
+            continue
+        try:
+            num = float(v)
+        except Exception:
+            continue
+        if num != num:  # NaN check without extra imports
+            continue
+        if num < MIN_COL_WIDTH:
+            num = MIN_COL_WIDTH
+        elif num > MAX_COL_WIDTH:
+            num = MAX_COL_WIDTH
+        clean[key] = round(num, 1)
+    return clean
+
+
+def sanitize_sort_history(history, max_items=MAX_SORT_HISTORY):
+    """Return a clean list of [col_key, bool] pairs with no duplicates."""
+    clean = []
+    seen = set()
+    if not isinstance(history, (list, tuple)):
+        return clean
+    for item in history:
+        if not isinstance(item, (list, tuple)) or len(item) < 2:
+            continue
+        col = state.to_text(item[0]).strip()
+        if not col or col in seen:
+            continue
+        seen.add(col)
+        clean.append([col, bool(item[1])])
+        if len(clean) >= max_items:
+            break
+    return clean
+
+
+def apply_column_order(columns, saved_order):
+    """Order `columns` according to `saved_order` without dropping or inventing columns."""
+    base_cols = []
+    seen = set()
+    for c in (columns or []):
+        ck = state.to_text(c)
+        if ck and ck not in seen:
+            seen.add(ck)
+            base_cols.append(ck)
+    if not saved_order:
+        return base_cols
+    base_set = set(base_cols)
+    ordered = []
+    added = set()
+    for c in saved_order:
+        ck = state.to_text(c)
+        if ck in base_set and ck not in added:
+            ordered.append(ck)
+            added.add(ck)
+    for ck in base_cols:
+        if ck not in added:
+            ordered.append(ck)
+    return ordered
+
+
 def safe_filename(name):
     cleaned = re.sub(r'[^A-Za-z0-9._ -]+', '_', state.to_text(name).strip())
     cleaned = cleaned.strip(' .') or u"preset"
@@ -35,7 +105,8 @@ def safe_filename(name):
 def make_preset(name, categories=None, special_sources=None, include_instances=True,
                 include_types=False, include_links=False, scope=u"Whole Project",
                 level=None, workset=None, selected_space_ids=None,
-                columns=None, query=u"", sort_column=None, sort_ascending=True,
+                columns=None, column_widths=None, query=u"", sort_column=None,
+                sort_ascending=True, sort_history=None,
                 grouped_mode=False, group_by=None, show_contents_panel=False,
                 content_categories=None, refresh_mode=u"Live (Auto)",
                 protect_excel=True, description=u"", builtin=False):
@@ -56,9 +127,11 @@ def make_preset(name, categories=None, special_sources=None, include_instances=T
         "workset": state.to_text(workset) if workset else None,
         "selected_space_ids": [int(x) for x in (selected_space_ids or [])],
         "columns": [state.to_text(c) for c in (columns or [u"Category", u"Family", u"Type", u"Level", u"I:Mark"])],
+        "column_widths": sanitize_column_widths(column_widths),
         "query": state.to_text(query),
         "sort_column": state.to_text(sort_column) if sort_column else None,
         "sort_ascending": bool(sort_ascending),
+        "sort_history": sanitize_sort_history(sort_history),
         "grouped_mode": bool(grouped_mode),
         "group_by": [state.to_text(g) for g in (group_by or [])],
         "show_contents_panel": bool(show_contents_panel),
@@ -83,9 +156,11 @@ def normalize_preset(data):
         workset=data.get("workset"),
         selected_space_ids=data.get("selected_space_ids"),
         columns=data.get("columns"),
+        column_widths=data.get("column_widths"),
         query=data.get("query", u""),
         sort_column=data.get("sort_column"),
         sort_ascending=data.get("sort_ascending", True),
+        sort_history=data.get("sort_history"),
         grouped_mode=data.get("grouped_mode", False),
         group_by=data.get("group_by"),
         show_contents_panel=data.get("show_contents_panel", False),
@@ -248,3 +323,171 @@ class PresetStore(object):
         preset = normalize_preset(data)
         preset["builtin"] = False
         return self.save_preset(preset)
+
+
+def default_ui_settings():
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "last_preset": None,
+        "global_column_widths": {},
+        "preset_views": {},
+        "window": {},
+    }
+
+
+def normalize_ui_settings(data):
+    out = default_ui_settings()
+    if not isinstance(data, dict):
+        return out
+    last = data.get("last_preset")
+    out["last_preset"] = state.to_text(last).strip() if last else None
+    out["global_column_widths"] = sanitize_column_widths(data.get("global_column_widths"))
+
+    raw_views = data.get("preset_views")
+    if isinstance(raw_views, dict):
+        views = {}
+        for pname, v in raw_views.items():
+            key = state.to_text(pname).strip()
+            if not key or not isinstance(v, dict):
+                continue
+            sort_col = v.get("sort_column")
+            views[key] = {
+                "column_widths": sanitize_column_widths(v.get("column_widths")),
+                "column_order": [state.to_text(c) for c in (v.get("column_order") or []) if state.to_text(c)],
+                "sort_column": state.to_text(sort_col) if sort_col else None,
+                "sort_ascending": bool(v.get("sort_ascending", True)),
+                "sort_history": sanitize_sort_history(v.get("sort_history")),
+            }
+        out["preset_views"] = views
+
+    raw_win = data.get("window")
+    if isinstance(raw_win, dict):
+        win = {}
+        for k, lo, hi in (("width", 640.0, 7680.0), ("height", 480.0, 4320.0), ("side_panel_width", 200.0, 1200.0)):
+            if k in raw_win:
+                try:
+                    val = float(raw_win[k])
+                    if val == val and lo <= val <= hi:
+                        win[k] = round(val, 1)
+                except Exception:
+                    pass
+        out["window"] = win
+    return out
+
+
+def merge_view_into_state(preset, settings):
+    """Compute effective (columns, column_widths, sort_column, sort_ascending, sort_history).
+
+    Layers global width memory -> preset widths -> remembered per-preset view state.
+    """
+    clean_preset = normalize_preset(preset)
+    clean_settings = normalize_ui_settings(settings)
+    pname = clean_preset["name"]
+    view = clean_settings["preset_views"].get(pname) or {}
+
+    columns = apply_column_order(clean_preset["columns"], view.get("column_order"))
+
+    widths = dict(clean_settings["global_column_widths"])
+    widths.update(clean_preset.get("column_widths") or {})
+    widths.update(view.get("column_widths") or {})
+
+    grouped_mode = bool(clean_preset.get("grouped_mode"))
+    valid_sort_cols = set(columns)
+    if grouped_mode:
+        valid_sort_cols.add(u"__COUNT__")
+
+    sort_col = view.get("sort_column") if view.get("sort_column") is not None else clean_preset.get("sort_column")
+    if sort_col and sort_col not in valid_sort_cols:
+        sort_col = clean_preset.get("sort_column")
+    if sort_col and sort_col not in valid_sort_cols:
+        sort_col = columns[0] if columns else None
+
+    if view.get("sort_column") is not None and view.get("sort_column") == sort_col:
+        sort_asc = bool(view.get("sort_ascending", True))
+        sort_hist = list(view.get("sort_history") or [])
+    else:
+        sort_asc = bool(clean_preset.get("sort_ascending", True))
+        sort_hist = list(clean_preset.get("sort_history") or [])
+
+    filtered_hist = []
+    for item in sort_hist:
+        if len(item) >= 2 and item[0] in valid_sort_cols and item[0] != sort_col:
+            filtered_hist.append((item[0], bool(item[1])))
+
+    return {
+        "columns": columns,
+        "column_widths": widths,
+        "sort_column": sort_col,
+        "sort_ascending": sort_asc,
+        "sort_history": filtered_hist,
+    }
+
+
+class SettingsStore(object):
+    """Persists grid layout memory (column widths, order, sort state, window size) across sessions."""
+
+    def __init__(self, filepath=None):
+        self.filepath = filepath or default_settings_path()
+
+    def load(self):
+        if not os.path.isfile(self.filepath):
+            return default_ui_settings()
+        try:
+            with open(self.filepath, "r") as fp:
+                data = json.load(fp)
+            return normalize_ui_settings(data)
+        except Exception:
+            return default_ui_settings()
+
+    def save(self, settings):
+        clean = normalize_ui_settings(settings)
+        parent = os.path.dirname(self.filepath)
+        if parent and not os.path.exists(parent):
+            os.makedirs(parent)
+        tmp_path = self.filepath + ".tmp"
+        with open(tmp_path, "w") as fp:
+            json.dump(clean, fp, indent=2, sort_keys=True)
+        try:
+            if os.path.exists(self.filepath):
+                os.remove(self.filepath)
+            os.rename(tmp_path, self.filepath)
+        except Exception:
+            with open(self.filepath, "w") as fp:
+                json.dump(clean, fp, indent=2, sort_keys=True)
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except Exception:
+                pass
+        return clean
+
+    def update_preset_view(self, settings, preset_name, column_widths=None,
+                           column_order=None, sort_column=None,
+                           sort_ascending=True, sort_history=None):
+        clean_widths = sanitize_column_widths(column_widths)
+        global_widths = dict(settings.get("global_column_widths") or {})
+        global_widths.update(clean_widths)
+        settings["global_column_widths"] = global_widths
+
+        pname = state.to_text(preset_name).strip() if preset_name else u""
+        if pname:
+            clean_order = [state.to_text(c) for c in (column_order or []) if state.to_text(c)]
+            allowed_keys = set(clean_order)
+            allowed_keys.add(u"__COUNT__")
+            views = dict(settings.get("preset_views") or {})
+            prev = dict(views.get(pname) or {})
+            merged_widths = dict(prev.get("column_widths") or {})
+            for k, v in clean_widths.items():
+                if not clean_order or k in allowed_keys:
+                    merged_widths[k] = v
+            views[pname] = {
+                "column_widths": merged_widths,
+                "column_order": clean_order,
+                "sort_column": state.to_text(sort_column) if sort_column else None,
+                "sort_ascending": bool(sort_ascending),
+                "sort_history": sanitize_sort_history(sort_history),
+            }
+            settings["preset_views"] = views
+            settings["last_preset"] = pname
+        return settings
+

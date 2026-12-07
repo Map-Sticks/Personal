@@ -121,6 +121,8 @@
                       CanUserAddRows="False" CanUserDeleteRows="False"
                       SelectionMode="Extended" SelectionUnit="FullRow"
                       CanUserSortColumns="True" CanUserReorderColumns="True" CanUserResizeColumns="True"
+                      Sorting="grid_sorting"
+                      ColumnReordered="grid_column_reordered"
                       MouseDoubleClick="row_double_clicked"
                       SelectionChanged="grid_selection_changed"
                       BeginningEdit="grid_beginning_edit"
