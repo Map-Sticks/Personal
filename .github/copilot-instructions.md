@@ -9,6 +9,10 @@ Before writing or changing any button, read:
 2. `docs/pyrevit-versions.md` - engine/version matrix and the IronPython 2.7 compatibility rules.
 3. `docs/revit-api-references.md` - where the authoritative API sources are.
 
+Official pyRevit agent skills are vendored in `.github/skills/` (see `SOURCE.md`); load whichever ones match the request
+(e.g. `revit-scripting` before any pyRevit MCP run, `extension-authoring` for buttons). If a skill conflicts with the
+hard rules below, the hard rules win.
+
 ## Hard rules
 
 - Write IronPython 2.7-compatible code: no f-strings, type hints, `pathlib`, or pip packages. It must run on
