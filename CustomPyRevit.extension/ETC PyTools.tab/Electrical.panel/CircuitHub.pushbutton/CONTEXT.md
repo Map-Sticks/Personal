@@ -1,13 +1,46 @@
 # CircuitHub - context and roadmap
 
-Status: first upgrade of the imported v11.3 baseline: panel rename/bulk rename and action safety.
-Mock tests pass; Windows/Revit validation is still required. Virtual panels, panel creation, and
-level editing are not implemented in this increment.
+## Next implementation priority #1 - Native Revit circuit naming schemes
+
+Show each panel's current scheme, project default, custom schemes, Circuit Prefix
+and separator. Explain which fields the chosen scheme uses. Add scheme selection
+and applicable parameter edits with a before/after preview and confirmation.
+Leave Circuit Number calculated by Revit, separate from editable Load Name.
+
+**Implementation safety note:** On 2026-12-20, Windows .NET Runtime event 1026
+recorded an access violation in `ElectricalEquipment.set_CircuitNamingSchemeId`
+during a standalone MCP dry run targeting `Undefined` equipment in Revit 2025.
+Circuit Hub does not call that setter. Do not reuse the probe or assume rollback
+protects against a process crash. Start read-only; leave unsupported equipment
+read-only and validate writes only in an approved disposable project.
+
+Status: HTML explorer on pyRevit 7, with the full native advanced editor and older-host fallback.
+Circuit edits change Load Name, not the Revit-controlled circuit number. No virtual equipment,
+panel creation or level changes are performed.
 Read the repo rules first (`.github/copilot-instructions.md`, `docs/*.md`).
 
 ## What it does today
 
-Modeless WPF window (`script.py` + `ui.xaml`) listing Panel > Circuit > Fixture rows with level
+The explorer (`app.js`, `app.css`) displays the active project's electrical equipment and power
+circuits, not links or just what is visible in a view. Click a panel to browse; check rows to
+act on them. Checkmarks can span panels and survive filters; review the out-of-view count or
+use Clear before a different operation. Checking another object kind clears the previous kind.
+Click the fixture count for details. A fraction means matches / total; Show members always shows
+the whole checked circuit. Select in Revit selects the actual object, including a circuit itself.
+Locate selection opens the editor and expands matching equipment, circuit and fixture rows.
+
+Rename opens a local draft. Edit individual values or use **Fill from originals** to rebuild all
+proposals using literal replacement, prefix and suffix. **Review in Revit** checks current values
+and opens a separate confirmation before writing. Duplicate load names are allowed; duplicate
+panel names are not. A refresh closes an open draft. Use Refresh after external changes or Undo.
+
+`lib/circuit_hub_web.py` attaches to the existing pyRevit output WebView2, not a second browser
+runtime. A persistent owner validates the source and session, accepts only known commands, and
+routes requests through the same document-guarded ExternalEvent as native actions. There is no
+local server. WebView2 discovery depends on pyRevit's output layout; if unavailable, use the
+native editor. Close both windows before reloading. Closing the editor ends the linked session.
+
+**Advanced editor** (`script.py` + `ui.xaml`) lists Panel > Circuit > Fixture rows with level
 filter and search. Actions: move circuits to another panel (bulk, button or Alt-drag), reassign /
 add / remove fixtures to circuits (from Revit selection or highlighted rows), create a new circuit
 from the Revit selection (optionally assigned to a highlighted panel), rename a circuit's Load
@@ -46,7 +79,7 @@ The **Panels** tab edits the built-in **Panel Name** parameter, not the family/t
   calls `UIDocument.ShowElements`. **Rows: Select in Revit** now also includes highlighted panel
   rows (the panel element itself, not its fixtures). Unassigned groups are ignored.
 
-## Author's wishes for the next version (priority)
+## Additional panel management requests
 
 1. **Virtual / "invisible" panels.** Move away from having to place a physical panel family
    in the model to host circuits. Create a panel by simply giving it a **name** (no modelled
@@ -86,6 +119,34 @@ The **Panels** tab edits the built-in **Panel Name** parameter, not the family/t
 - Picking a panel hides/restores the modeless window; Escape is handled as cancellation.
 
 ## Remaining review notes
+
+### Recommended follow-up work, in priority order
+
+1. **Native circuit naming schemes:** implement the panel controls and safeguards above.
+2. **Connection preflight:** show connector, voltage, pole and distribution-system conflicts
+   before moves; distinguish confirmed incompatibilities from unknown values.
+3. **Worksharing:** identify borrowed elements and owners in the preview; test concurrent
+   edits, relinquishment and rolled-back commits with two users.
+4. **Panel capacity:** show occupied, spare, space and available slots with verified schedule
+   semantics. Do not infer spare capacity just from the circuit count.
+5. **Electrical review:** add project-unit demand and connected-load columns, phase totals,
+   imbalance indicators and links to the underlying Revit parameters.
+6. **Bulk rename:** offer reusable naming recipes, numbering sequences and a duplicate/name-quality
+   report; preview conflicts and any temporary names needed for swaps.
+7. **Navigation:** add upstream/downstream feeder tracing, jump to existing panel schedules,
+   and offer a choice of views when Revit cannot show equipment.
+8. **Editing parity:** bring fixture reassignment, schedule creation and panel picking into
+   the web workspace with explicit source/destination previews.
+9. **Selection safety:** show a reviewable list of hidden checked rows and add a visible-only
+   scope; preserve separate editor filters when locating model objects.
+10. **Refresh:** benchmark large projects, refresh only affected branches where safe, and keep
+    drafts for reconciliation rather than discarding them after a model refresh.
+11. **Quality checks:** report unnamed loads, empty equipment, unassigned circuits, ambiguous
+    fixture memberships and unresolved levels, with per-issue navigation.
+12. **Accessibility:** check screen-reader announcements, high contrast, high DPI, keyboard-only
+    workflows, mixed-language project names and long translations.
+13. **Release coverage:** exercise the ribbon lifecycle on each supported host, including
+    reopening after output closure, project switches, queued actions, Escape and Undo.
 
 - With Auto refresh off, the visible tree/details can remain stale after external edits or Undo
   until Refresh, although actions no longer use stale membership data.
@@ -133,6 +194,13 @@ Always give Revit test steps (reload pyRevit, open CircuitHub, which button, exp
 Run the mock checks with `python -m unittest discover -s tests -v`.
 
 ## Revit acceptance checks (disposable project)
+
+On pyRevit 7 first verify the HTML explorer opens, search a known fixture ID, expand its circuit,
+and compare Select in Revit with Show members. Check two circuits, rename with a prefix and
+override one value. Cancel the native preview, then confirm on a second attempt and Undo once.
+Repeat for two panels and try duplicate names. Switch documents with the explorer open and
+verify actions are blocked. Click **Advanced editor** for the native checks below; on older
+pyRevit versions the native editor opens directly.
 
 1. Close any existing CircuitHub window, reload pyRevit, then click **ETC PyTools > Electrical >
    Circuit Hub**. Test with IronPython 2.7 on the supported Revit 2023-2025 installations.

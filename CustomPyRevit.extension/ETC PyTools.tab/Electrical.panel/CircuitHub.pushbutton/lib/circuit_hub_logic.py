@@ -13,6 +13,23 @@ def element_id_value(element_id):
         return element_id.IntegerValue
 
 
+def load_rename_plan(proposals):
+    """Validate (circuit id, old, proposed) rows. Load names need not be unique."""
+    changes = []
+    seen = set()
+    for cid, old, proposed in proposals:
+        if cid in seen:
+            raise ValueError("A circuit was included more than once.")
+        seen.add(cid)
+        name = (proposed or "").strip()
+        if not name or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in proposed):
+            raise ValueError("Circuit id {0}: Load Name must be nonempty and contain "
+                             "no control characters.".format(cid))
+        if name != old:
+            changes.append((cid, old, name))
+    return changes
+
+
 def panel_rename_plan(existing_names, proposed_names):
     """Return (id, old name, new name) changes, or reject the entire request."""
     changes = []

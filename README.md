@@ -344,7 +344,12 @@ Review the
 [detailed assessment and Revit acceptance checks](docs/find-linked-fixtures-review.md)
 before production use.
 
-`CircuitHub` (Electrical panel) manages circuits and panels in a modeless window. Its **Panels** tab
+`CircuitHub` (Electrical panel) opens a modeless HTML explorer on pyRevit 7 with WebView2 messaging.
+Browse panel groups, filter by level or assignment, search names and IDs, and expand fixture counts.
+Check rows to select or show objects, move circuits, or preview panel and circuit Load Name edits.
+**Select in Revit** selects circuit objects; **Show members** shows all their fixtures, even when
+search hides some. **Advanced editor** opens the full native workspace, also used on older hosts.
+Its **Panels** tab
 supports single-panel rename and bulk literal find/replace with prefixes/suffixes, a confirmation
 preview, duplicate-name checks, and one undoable transaction. It also includes category filtering,
 row-specific add/remove actions, unassigned circuits grouped by fixture level, and panel picking.
@@ -616,7 +621,7 @@ Before merging this button's pull request:
 ## Check CircuitHub
 
 ```sh
-python -m unittest discover -s tests -p test_circuit_hub.py -v
+python -m unittest discover -s tests -p "test_circuit_hub*.py" -v
 ```
 
 These tests use mock Revit/WPF objects to check rename validation, cancellation, rollback,

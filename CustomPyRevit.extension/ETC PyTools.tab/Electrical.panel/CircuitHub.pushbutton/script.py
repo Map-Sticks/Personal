@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Circuit Hub - circuit management and validated panel renaming."""
+"""Circuit Hub - explore equipment and circuits, edit loads and manage connections."""
 __title__ = "Circuit\nHub"
 __author__ = "Jacques-Michael"
 __persistentengine__ = True
@@ -8,7 +8,9 @@ import os
 import re
 import json
 import traceback
+from contextlib import closing
 from functools import wraps
+from circuit_hub_logic import load_rename_plan
 from circuit_hub_logic import element_id_value, panel_rename_plan, bulk_panel_name, text_type
 from circuit_hub_logic import (ALL_FAMILIES, ALL_TYPES, family_type_options, family_type_filter_active,
                                matches_family_type, panel_row_text)
@@ -235,6 +237,24 @@ def element_label(el):
     return "{0}: {1} ({2})".format(category_name(el), safe_name(el), element_id_value(el.Id))
 
 
+def checked_add(circuit, elements):
+    if not circuit.AddToCircuit(elements):
+        raise UserFacingError("Revit refused the circuit connection. All changes rolled back.")
+
+
+def batch_rows(rows, title):
+    if len(rows) <= 1:
+        for row in rows:
+            yield row
+        return
+    with forms.ProgressBar(title=title + " {value}/{max_value}", cancellable=True) as progress:
+        for index, row in enumerate(rows, 1):
+            yield row
+            progress.update_progress(index, len(rows))
+            if progress.cancelled:
+                raise UserFacingError(title + " cancelled. All changes rolled back.")
+
+
 def get_load_name(circuit):
     try:
         p = circuit.get_Parameter(BuiltInParameter.RBS_ELEC_CIRCUIT_NAME)
@@ -261,12 +281,28 @@ def panel_name_parameter(panel):
     return param
 
 
-def set_load_name(circuit, value):
-    p = circuit.get_Parameter(BuiltInParameter.RBS_ELEC_CIRCUIT_NAME)
-    if p and not p.IsReadOnly:
-        p.Set(value or "")
-        return True
-    return False
+def load_name_parameter(circuit):
+    if circuit is None:
+        raise UserFacingError("A selected circuit no longer exists. Refresh and retry.")
+    param = circuit.get_Parameter(BuiltInParameter.RBS_ELEC_CIRCUIT_NAME)
+    if param is None or param.IsReadOnly or param.StorageType != StorageType.String:
+        raise UserFacingError("Circuit id {0} has no writable Load Name parameter."
+                              .format(element_id_value(circuit.Id)))
+    return param
+
+
+def apply_load_renames(changes, progress=None):
+    for index, (cid, old, new) in enumerate(changes, 1):
+        param = load_name_parameter(doc.GetElement(as_eid(cid)))
+        if (param.AsString() or "") != old:
+            raise UserFacingError("Load Name changed after preview. Refresh and retry.")
+        if not param.Set(new) or param.AsString() != new:
+            raise UserFacingError("Revit refused Load Name for circuit id {0}. "
+                                  "All changes rolled back.".format(cid))
+        if progress is not None:
+            progress.update_progress(index, len(changes))
+            if progress.cancelled:
+                raise UserFacingError("Load rename cancelled. All changes rolled back.")
 
 
 def circuit_number(circuit):
@@ -700,6 +736,7 @@ class Cache(object):
         self.level_names = []
         self.category_names = []
         self.memberships = {}
+        self.fixtures = {}
         self.circuit_details = {}
         self.dirty = True
 
@@ -717,6 +754,7 @@ class Cache(object):
         self.circuits = []
         self.templates = {}
         self.memberships = {}
+        self.fixtures = {}
         self.circuit_details = {}
         cat_set = set()
         for panel in FilteredElementCollector(doc).OfCategory(BuiltInCategory.OST_ElectricalEquipment).WhereElementIsNotElementType():
@@ -738,12 +776,15 @@ class Cache(object):
                 circuit_number(es), get_load_name(es) or "-")
             try:
                 seen = set()
+                fixtures = []
                 for el in es.Elements:
                     cat_set.add(category_name(el))
                     eid = element_id_value(el.Id)
                     if eid not in seen:
                         self.memberships.setdefault(eid, []).append(es)
+                        fixtures.append((eid, element_label(el)))
                         seen.add(eid)
+                self.fixtures[element_id_value(es.Id)] = fixtures
             except Exception as ex:
                 raise UserFacingError(
                     "Could not read circuit membership. No action was run. "
@@ -787,6 +828,27 @@ class Cache(object):
                 key = pid
             groups.setdefault(key, []).append(c)
         return groups
+
+    def web_data(self):
+        groups = []
+        for pid, circuits in self.grouped().items():
+            if is_unassigned_panel_key(pid):
+                row = dict(id="", name=unassigned_panel_label(pid), level=pid[1],
+                           family="", type="", circuits=[])
+            else:
+                panel = self.panels[pid]
+                family, kind = self.family_type_of(pid)
+                row = dict(id=str(pid), name=get_panel_name(panel), panelName=get_panel_name(panel, ""),
+                           level=panel_level_name(panel),
+                           family=family, type=kind, circuits=[])
+            for circuit in sorted(circuits, key=circuit_sort_key):
+                cid = element_id_value(circuit.Id)
+                row["circuits"].append(dict(
+                    id=str(cid), number=circuit_number(circuit), load=get_load_name(circuit),
+                    fixtures=[dict(id=str(eid), label=label) for eid, label in self.fixtures[cid]]))
+            groups.append(row)
+        groups.sort(key=lambda group: (not group["id"], group["name"].lower()))
+        return dict(document=doc.Title, groups=groups)
 
 CACHE = Cache()
 
@@ -873,6 +935,8 @@ class CircuitHub(forms.WPFWindow):
         self.pending_external_action = None
         self.executing = False
         self.closed = False
+        self.web = None
+        self.output = None
         self.document = doc
         self.application = uidoc.Application.Application
         self.document_change_subscribed = False
@@ -901,6 +965,10 @@ class CircuitHub(forms.WPFWindow):
             ", ".join(self.allowed_categories) if self.allowed_categories else "<none>", SETTINGS_FILE))
 
     def wire_events(self):
+        self.btnWeb.Click += self.on_web
+        self.btnCopyIds.Click += self.on_copy_ids
+        self.btnSelectSystems.Click += self.on_select_systems
+        self.btnBulkLoads.Click += self.on_bulk_rename_loads
         self.btnRefresh.Click += self.on_refresh
         self.btnUndoLast.Click += self.on_undo_last
         self.btnLocateRevitSelection.Click += self.on_locate_revit_selection
@@ -1153,18 +1221,22 @@ class CircuitHub(forms.WPFWindow):
 
     @api_callback
     def on_clear_panel_filters(self, sender, args):
+        self.reset_filters()
+        self.save_current_settings()
+        self.build_list()
+
+    def reset_filters(self):
         self.level_filter = "<All Levels>"
         self.family_filter = ALL_FAMILIES
         self.type_filter = ALL_TYPES
         was_building = self.building
         self.building = True
         try:
+            self.tbSearch.Text = ""
             self.populate_level_filter()
         finally:
             self.building = was_building
         self.populate_family_type_filters()
-        self.save_current_settings()
-        self.build_list()
 
     @api_callback
     def on_show_empty_panels_changed(self, sender, args):
@@ -1192,13 +1264,19 @@ class CircuitHub(forms.WPFWindow):
         try:
             self.txtStatus.Text = text_type(msg)
             self.lbLog.Items.Insert(0, text_type(msg))
+            if self.lbLog.Items.Count > 150:
+                self.lbLog.Items.RemoveAt(150)
+            if self.web:
+                self.web.status(text_type(msg))
         except Exception:
-            print(msg)
+            LOGGER.warning("Circuit Hub status failed:\n" + traceback.format_exc())
 
     def on_closed(self, sender, args):
         global DOC_CHANGED_HANDLER
         self.closed = True
         self.pending_external_action = None
+        if getattr(self, "web", None):
+            self.web.window.Close()
         self.save_current_settings()
         try:
             if DOC_CHANGED_HANDLER is not None:
@@ -1209,6 +1287,8 @@ class CircuitHub(forms.WPFWindow):
 
     def on_preview_key_down(self, sender, args):
         try:
+            if isinstance(Keyboard.FocusedElement, Controls.TextBox):
+                return
             if args.Key == Key.Z and (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control:
                 args.Handled = True
                 self.on_undo_last(None, None)
@@ -1217,6 +1297,8 @@ class CircuitHub(forms.WPFWindow):
 
     def queue_refresh_from_doc_changed(self):
         CACHE.dirty = True
+        if not self.auto_refresh_enabled and not self.executing and not self.closed:
+            self.log("Model changed. Refresh to see the latest circuits and equipment.")
         if (self.closed or self.executing or not self.auto_refresh_enabled
                 or self.pending_external_action is not None):
             return
@@ -1238,8 +1320,13 @@ class CircuitHub(forms.WPFWindow):
     def on_close(self, sender, args): self.Close()
     @api_callback
     def on_refresh(self, sender, args): self.refresh()
-    @api_callback
-    def on_search_changed(self, sender, args): self.build_list()
+    def on_search_changed(self, sender, args):
+        if self.closed or self.building:
+            return
+        if self.pending_external_action is None:
+            self.run_direct("search", self.build_list, False, False)
+        elif self.pending_external_action[0] != "search":
+            self.search_pending = True
 
     def refresh(self):
         self.pending_select_tags = self.selected_tags()
@@ -1252,6 +1339,8 @@ class CircuitHub(forms.WPFWindow):
         self.populate_family_type_filters()
         self.sync_category_filter_ui()
         self.build_list()
+        if self.web:
+            self.web.update(CACHE.web_data())
 
     def make_text(self, text, bold=False, fg=None):
         tb = TextBlock()
@@ -1264,6 +1353,10 @@ class CircuitHub(forms.WPFWindow):
 
     def make_small_button(self, text, width, tag, handler):
         b = Button(); b.Content = text; b.Width = width; b.Height = 22; b.Margin = Thickness(0, 0, 4, 0); b.Tag = tag; b.Click += handler
+        b.Padding = Thickness(0)
+        b.MinHeight = 0
+        b.ToolTip = ("Remove only this fixture link" if text == "-" else
+                     "Add or reassign the Revit selection to this circuit")
         return b
 
     def style_item(self, item, tag, hover=False, invalid=False):
@@ -1284,6 +1377,8 @@ class CircuitHub(forms.WPFWindow):
 
     def make_item(self, text, tag):
         item = ListBoxItem(); item.Tag = tag; self.style_item(item, tag)
+        if tag[0] in ("panel", "circuit", "element"):
+            item.ToolTip = u"{0}\nRevit ID: {1}".format(text, tag[1])
         sp = StackPanel(); sp.Orientation = Controls.Orientation.Horizontal
         if tag[0] == "circuit":
             sp.Children.Add(self.make_small_button("+", 26, tag, self.on_inline_add_to_circuit)); sp.Children.Add(self.make_text(text, True, None))
@@ -1299,6 +1394,8 @@ class CircuitHub(forms.WPFWindow):
     def build_list(self):
         self.building = True
         flt = (self.tbSearch.Text or "").strip().lower()
+        if not self.pending_select_tags:
+            self.pending_select_tags = self.selected_tags()
         self.lbItems.Items.Clear()
         groups = CACHE.grouped()
         panel_keys = [x for x in groups.keys() if x is not None]
@@ -1313,6 +1410,10 @@ class CircuitHub(forms.WPFWindow):
         type_filter = self.type_filter or ALL_TYPES
         family_type_active = family_type_filter_active(family_filter, type_filter)
         row_count = 0; visible_panel_count = 0
+        circuit_count = 0
+        fixture_matches = set()
+        if flt.isdigit():
+            fixture_matches = set(element_id_value(c.Id) for c in CACHE.memberships.get(int(flt), []))
         for pid in panel_keys:
             is_unassigned = is_unassigned_panel_key(pid)
             # Unassigned groups have no family/type, so a family/type filter hides them.
@@ -1345,11 +1446,14 @@ class CircuitHub(forms.WPFWindow):
             else:
                 pfamily, ptype = CACHE.family_type_of(pid)
                 panel_search_text = u"{0} {1} {2}".format(pname, pfamily, ptype)
-            panel_match = flt in panel_search_text.lower() if flt else True
+            panel_match = not flt or flt in panel_search_text.lower() or flt == str(pid)
             for c in circuits:
-                if not flt or panel_match or flt in circuit_label(c).lower(): visible.append(c)
+                cid = element_id_value(c.Id)
+                if panel_match or flt == str(cid) or cid in fixture_matches or flt in circuit_label(c).lower():
+                    visible.append(c)
             if flt and not panel_match and not visible: continue
             visible_panel_count += 1
+            circuit_count += len(visible)
             panel_is_open = (pid in self.expanded_panel_ids) or bool(flt)
             picon = "-" if panel_is_open else "+"
             panel_tag = ("unassigned_panel", pid) if is_unassigned else ("panel", pid)
@@ -1361,14 +1465,17 @@ class CircuitHub(forms.WPFWindow):
             if panel_is_open:
                 for c in visible:
                     cid = element_id_value(c.Id)
-                    icon = "-" if cid in self.expanded_circuit_ids else "+"
+                    expanded = cid in self.expanded_circuit_ids or cid in fixture_matches
+                    icon = "-" if expanded else "+"
                     self.lbItems.Items.Add(self.make_item("  {0} CIRCUIT  {1}".format(icon, circuit_label(c)), ("circuit", cid))); row_count += 1
-                    if cid in self.expanded_circuit_ids:
-                        try:
-                            for el in c.Elements:
-                                self.lbItems.Items.Add(self.make_item("      FIXTURE  {0}".format(element_label(el)), ("element", element_id_value(el.Id), cid))); row_count += 1
-                            self.lbItems.Items.Add(self.make_item("      Add selected fixture(s) from Revit view to this circuit", ("addrow", cid))); row_count += 1
-                        except Exception: pass
+                    if expanded:
+                        for eid, label in CACHE.fixtures[cid]:
+                            if cid in fixture_matches and str(eid) != flt:
+                                continue
+                            self.lbItems.Items.Add(self.make_item("      FIXTURE  {0}".format(label), ("element", eid, cid))); row_count += 1
+                        self.lbItems.Items.Add(self.make_item("      Add selected fixture(s) from Revit view to this circuit", ("addrow", cid))); row_count += 1
+        self.txtSummary.Text = ("{0} groups   |   {1} circuits".format(visible_panel_count, circuit_count)
+                                if row_count else "No matches. Clear filters or show empty panels.")
         self.restore_pending_selection(); self.update_target_from_selection(); self.update_details()
         self.building = False
         self.log("Loaded {0} rows across {1} visible panel(s). Level filter: {2}. {3}.".format(
@@ -1399,17 +1506,19 @@ class CircuitHub(forms.WPFWindow):
         return result
 
     def selected_panel_id_from_tool(self):
-        for tag in self.selected_tags():
-            if tag and tag[0] == "panel": return tag[1]
-        return None
+        ids = self.selected_real_panel_ids()
+        if len(ids) > 1:
+            raise UserFacingError("Highlight only one destination panel.")
+        return ids[0] if ids else None
 
     def restore_pending_selection(self):
         if not self.pending_select_tags: return
-        wanted = list(self.pending_select_tags); self.pending_select_tags = []
+        wanted = set(self.pending_select_tags); self.pending_select_tags = []
         for item in self.lbItems.Items:
-            try:
-                if item.Tag in wanted: item.IsSelected = True
-            except Exception: pass
+            if item.Tag in wanted:
+                item.IsSelected = True
+        if self.lbItems.SelectedItem is not None:
+            self.lbItems.ScrollIntoView(self.lbItems.SelectedItem)
 
     def on_list_selection_changed(self, sender, args):
         if self.building: return
@@ -1437,9 +1546,14 @@ class CircuitHub(forms.WPFWindow):
             self.txtPanel.Text = "Target panel: " + panel_name
             self.txtCircuit.Text = "Target circuit: " + number
             self.txtLoad.Text = "Target load: " + load
-        try:
-            self.txtSelectedSummary.Text = "Highlighted rows: {0} circuit row(s), {1} fixture row(s).".format(len([t for t in self.selected_tags() if t[0]=='circuit']), len(self.selected_element_ids()))
-        except Exception: pass
+        tags = [t for t in self.selected_tags() if t[0] in ("panel", "circuit", "element")]
+        if not tags:
+            self.txtSelectedSummary.Text = "No rows highlighted."
+        elif len(tags) == 1:
+            self.txtSelectedSummary.Text = "{0}  |  Revit ID {1}".format(tags[0][0].title(), tags[0][1])
+        else:
+            self.txtSelectedSummary.Text = "{0} panels, {1} circuits, {2} fixtures".format(
+                *[sum(t[0] == kind for t in tags) for kind in ("panel", "circuit", "element")])
 
     @api_callback
     def on_list_double_click(self, sender, args): self.toggle_expand_selected()
@@ -1485,6 +1599,8 @@ class CircuitHub(forms.WPFWindow):
     @api_callback
     def on_show_target_only(self, sender, args):
         if self.target_circuit_id is None: self.log("Click a target circuit first."); return
+        if self.tbSearch.Text or self.level_filter != "<All Levels>" or family_type_filter_active(self.family_filter, self.type_filter):
+            self.reset_filters()
         self.expanded_panel_ids.clear(); self.expanded_circuit_ids.clear()
         c = doc.GetElement(as_eid(self.target_circuit_id))
         if c:
@@ -1496,17 +1612,145 @@ class CircuitHub(forms.WPFWindow):
     @api_callback
     def on_locate_revit_selection(self, sender, args):
         selected = self.current_revit_selection_ids(False)
-        if not selected: self.log("Select fixture(s) in Revit first, then click Locate selection."); return
-        self.expanded_panel_ids.clear(); self.expanded_circuit_ids.clear(); self.pending_select_tags = []
-        found = 0
+        if not selected: self.log("Select equipment, circuits or fixtures in Revit first."); return
+        tags = []
         for eid in selected:
+            if eid in CACHE.panels:
+                tags.append(("panel", eid))
+            if eid in CACHE.circuit_details:
+                tags.append(("circuit", eid))
             for c in find_circuits_containing(eid):
-                cid = element_id_value(c.Id)
-                pid = panel_id_of(c)
-                self.expanded_panel_ids.add(unassigned_key_for_circuit(c) if pid is None else pid)
-                self.expanded_circuit_ids.add(cid); self.pending_select_tags.append(("element", eid, cid)); self.target_circuit_id = cid; found += 1
-        if found == 0: self.log("Selected Revit element(s) were not found on any listed circuit."); return
-        self.build_list(); self.log("Located {0} Revit-selected fixture/circuit link(s) in the tool.".format(found))
+                tags.append(("element", eid, element_id_value(c.Id)))
+        if not tags:
+            self.log("No selected equipment or power circuit links found.")
+            return
+        self.reveal_tags(tags)
+        self.log("Located {0} matching row(s) in the editor.".format(len(tags)))
+
+    def reveal_tags(self, tags):
+        self.reset_filters()
+        self.expanded_panel_ids.clear()
+        self.expanded_circuit_ids.clear()
+        self.pending_select_tags = tags
+        groups = CACHE.grouped()
+        parents = dict((element_id_value(c.Id), pid) for pid, systems in groups.items() for c in systems)
+        for tag in tags:
+            if tag[0] == "panel":
+                if not groups.get(tag[1]):
+                    self.show_empty_panels = True
+                self.expanded_panel_ids.add(tag[1])
+            else:
+                cid = tag[-1]
+                self.expanded_panel_ids.add(parents[cid])
+                if tag[0] == "element":
+                    self.expanded_circuit_ids.add(cid)
+        self.building = True
+        self.sync_category_filter_ui()
+        self.build_list()
+        if set(tags) != set(self.selected_tags()):
+            raise UserFacingError("Not all requested rows are available. Refresh and retry.")
+
+    def on_copy_ids(self, sender, args):
+        from System.Windows import Clipboard
+        ids = sorted(set(t[1] for t in self.selected_tags() if t[0] in ("panel", "circuit", "element")))
+        if not ids:
+            self.log("Highlight real equipment, circuit or fixture rows first.")
+            return
+        try:
+            Clipboard.SetText(", ".join(str(value) for value in ids))
+            self.log("Copied {0} Revit ID(s).".format(len(ids)))
+        except Exception as ex:
+            show_warning("Copy IDs", text_type(ex))
+
+    @api_callback
+    def on_select_systems(self, sender, args):
+        ids = self.selected_circuit_ids()
+        if not ids or any(cid not in CACHE.circuit_details for cid in ids):
+            raise UserFacingError("Highlight current circuit or fixture rows first.")
+        uidoc.Selection.SetElementIds(id_list(ids))
+        self.log("Selected {0} circuit object(s) in Revit.".format(len(ids)))
+
+    def open_web(self):
+        if self.web:
+            self.web.window.Activate()
+            return
+        if self.output is None:
+            self.log("Reopen Circuit Hub with pyRevit 7 to use Web explorer.")
+            return
+        try:
+            from circuit_hub_web import Explorer
+            explorer = Explorer(self.output, self)
+            explorer.open(CACHE.web_data())
+            self.web = explorer
+        except Exception as ex:
+            LOGGER.warning("Web explorer unavailable:\n" + traceback.format_exc())
+            self.Show()
+            self.log("Using the native editor. Web explorer unavailable: {0}".format(ex))
+
+    @api_callback
+    def on_web(self, sender, args):
+        self.open_web()
+
+    def queue_web_command(self, action, kind, ids, changes=None):
+        if self.executing or self.pending_external_action is not None:
+            self.log("Revit is busy. Wait for the current action to finish, then retry.")
+            return
+        name = "on_refresh" if action == "refresh" else "web_" + action
+        self.run_direct(name, lambda: self.web_command(action, kind, ids, changes), False, False)
+
+    def web_command(self, action, kind, ids, changes=None):
+        if not self.web:
+            return
+        if action == "refresh":
+            self.refresh()
+            self.log("Explorer refreshed.")
+            return
+        if action == "locate":
+            self.Show()
+            self.Activate()
+            self.on_locate_revit_selection(None, None)
+            return
+        index = {"panel": CACHE.panels, "circuit": CACHE.circuit_details,
+                 "fixture": CACHE.memberships}
+        if any(value not in index[kind] for value in ids):
+            raise UserFacingError("These rows have changed. Refresh Circuit Hub and try again.")
+        if action == "rename":
+            parameter = panel_name_parameter if kind == "panel" else load_name_parameter
+            proposals = []
+            for eid, (old, new) in zip(ids, changes):
+                if old == new:
+                    continue
+                if (parameter(doc.GetElement(as_eid(eid))).AsString() or "") != old:
+                    raise UserFacingError("A name has changed. Refresh and review the new names.")
+                proposals.append((eid, old, new))
+            if kind == "panel":
+                self.rename_panels([(eid, new) for eid, old, new in proposals])
+            else:
+                self.rename_loads(proposals)
+            return
+        if action in ("select", "show"):
+            if kind == "circuit" and action == "show":
+                ids = sorted(set(eid for cid in ids for eid, label in CACHE.fixtures[cid]))
+            self.select_objects(ids, action == "show")
+            return
+        if action == "move":
+            pid = self.pick_panel_id()
+            if pid is not None:
+                self.move_circuit_ids_to_panel(ids, pid, "Move circuits")
+            else:
+                self.log("Move cancelled.")
+            return
+        if ids:
+            if kind == "fixture":
+                tags = [("element", eid, element_id_value(c.Id))
+                        for eid in ids for c in CACHE.memberships[eid]]
+            else:
+                tags = [(kind, value) for value in ids]
+            self.reveal_tags(tags)
+        self.workspaceTabs.SelectedIndex = 1 if kind == "panel" else 0
+        self.Show()
+        self.Activate()
+        self.log("Review the highlighted rows in the editor.")
 
     # ---------------- Alt-drag/drop support ----------------
     def item_from_original_source(self, source):
@@ -1685,7 +1929,7 @@ class CircuitHub(forms.WPFWindow):
                             old_circuit.RemoveFromCircuit(es_old)
                             removed += 1
                         es_new = ElementSet(); es_new.Insert(fixture)
-                        target_circuit.AddToCircuit(es_new)
+                        checked_add(target_circuit, es_new)
                         added += 1
                     return "Alt-drag reassigned {0} fixture row(s) to circuit {1}. Removed {2} old link(s).".format(added, circuit_number(target_circuit), removed)
                 self.run_direct("alt_drag_reassign_fixtures", work, True)
@@ -1734,6 +1978,9 @@ class CircuitHub(forms.WPFWindow):
                 CACHE.build()
             msg = run_transaction(name, work) if use_transaction else work()
             if refresh: self.refresh()
+            if getattr(self, "search_pending", False):
+                self.search_pending = False
+                self.build_list()
             if msg: self.log(msg)
         except OperationCanceledException:
             self.log("Cancelled: " + name)
@@ -1830,10 +2077,11 @@ class CircuitHub(forms.WPFWindow):
             for param, old, new in parameters:
                 if (param.AsString() or "") != old:
                     raise UserFacingError("A panel name changed after preview. Refresh and retry.")
-            for param, old, new in parameters:
-                if not param.Set(new):
-                    raise UserFacingError(
-                        "Revit refused Panel Name '{0}'. The rename action was rolled back.".format(new))
+            with closing(batch_rows(parameters, "Renaming panels")) as rows:
+                for param, old, new in rows:
+                    if not param.Set(new) or param.AsString() != new:
+                        raise UserFacingError(
+                            "Revit refused Panel Name '{0}'. The rename action was rolled back.".format(new))
             return "Renamed {0} panel(s).".format(len(changes))
         self.run_direct("Rename Panels", work, True)
 
@@ -1853,45 +2101,67 @@ class CircuitHub(forms.WPFWindow):
 
     def add_or_reassign_selection_to_circuit(self, target_cid, transaction_name):
         selected_ids = self.current_revit_selection_ids(True, "add/reassign selected fixture(s) to circuit")
+        if target_cid not in CACHE.circuit_details:
+            raise UserFacingError("This target circuit is no longer available. Refresh and retry.")
+        selected_ids = [eid for eid in selected_ids if not any(
+            element_id_value(c.Id) == target_cid for c in find_circuits_containing(eid))]
+        if not selected_ids:
+            self.log("All selected fixtures are already on this circuit.")
+            return
+        existing = elements_with_existing_circuits(selected_ids)
+        if not forms.alert("Connect {0} fixture(s) to circuit ID {1}? Existing power links for "
+                           "these fixtures will be removed.".format(len(selected_ids), target_cid),
+                           expanded=describe_existing_memberships(existing) if existing else None,
+                           yes=True, no=True, ok=False):
+            self.log("Connection cancelled.")
+            return
         def work():
             target_circuit = doc.GetElement(as_eid(target_cid)); validate_phase_compatibility(target_circuit, selected_ids)
             removed = 0; added = 0
-            for eid in selected_ids:
-                fixture = doc.GetElement(as_eid(eid))
-                if fixture is None: continue
-                for old_circuit in find_circuits_containing(eid):
-                    if element_id_value(old_circuit.Id) == target_cid: continue
-                    es_old = ElementSet(); es_old.Insert(fixture); old_circuit.RemoveFromCircuit(es_old); removed += 1
-                es_new = ElementSet(); es_new.Insert(fixture); target_circuit.AddToCircuit(es_new); added += 1
+            with closing(batch_rows(selected_ids, "Connecting fixtures")) as rows:
+                for eid in rows:
+                    fixture = doc.GetElement(as_eid(eid))
+                    if fixture is None:
+                        raise UserFacingError("A fixture was removed. Refresh and retry.")
+                    elements = ElementSet()
+                    elements.Insert(fixture)
+                    for old_circuit in find_circuits_containing(eid):
+                        old_circuit.RemoveFromCircuit(elements)
+                        removed += 1
+                    checked_add(target_circuit, elements)
+                    added += 1
             self.target_circuit_id = target_cid
             return "Added/reassigned {0} selected fixture(s) to circuit {1}. Removed {2} old link(s).".format(added, circuit_number(target_circuit), removed)
         self.run_direct(transaction_name, work, True)
 
     def remove_fixture_ids_from_circuits(self, fixture_ids, transaction_name):
-        def work():
-            removed = 0
-            for eid in fixture_ids:
-                fixture = doc.GetElement(as_eid(eid))
-                if fixture is None: continue
-                for c in find_circuits_containing(eid):
-                    es = ElementSet(); es.Insert(fixture); c.RemoveFromCircuit(es); removed += 1
-            return "Removed {0} fixture-circuit link(s).".format(removed)
-        self.run_direct(transaction_name, work, True)
+        tags = [("element", eid, element_id_value(c.Id)) for eid in fixture_ids
+                for c in find_circuits_containing(eid)]
+        self.remove_fixture_rows(tags, transaction_name)
 
     def remove_fixture_rows(self, tags, transaction_name):
-        links = set((tag[1], tag[2]) for tag in tags if tag[0] == "element")
+        links = sorted(set((tag[1], tag[2]) for tag in tags if tag[0] == "element"))
+        if not links:
+            self.log("The selection has no matching power circuit links.")
+            return
+        if not forms.alert("Disconnect {0} fixture-circuit link(s)?".format(len(links)),
+                           expanded="\n".join("Fixture {0} - circuit {1}".format(*link) for link in links),
+                           yes=True, no=True, ok=False):
+            self.log("Removal cancelled.")
+            return
         def work():
-            for eid, cid in links:
-                fixture = doc.GetElement(as_eid(eid))
-                circuit = doc.GetElement(as_eid(cid))
-                if fixture is None or circuit is None:
-                    raise UserFacingError("A highlighted fixture or circuit no longer exists. Refresh and retry.")
-                if cid not in [element_id_value(c.Id) for c in find_circuits_containing(eid)]:
-                    raise UserFacingError("A highlighted fixture is no longer on its displayed circuit. Refresh and retry.")
-                elements = ElementSet()
-                elements.Insert(fixture)
-                circuit.RemoveFromCircuit(elements)
-            return "Removed {0} displayed fixture-circuit link(s).".format(len(links))
+            with closing(batch_rows(links, "Disconnecting fixtures")) as rows:
+                for eid, cid in rows:
+                    fixture = doc.GetElement(as_eid(eid))
+                    circuit = doc.GetElement(as_eid(cid))
+                    if fixture is None or circuit is None:
+                        raise UserFacingError("A highlighted fixture or circuit no longer exists. Refresh and retry.")
+                    if cid not in [element_id_value(c.Id) for c in find_circuits_containing(eid)]:
+                        raise UserFacingError("A highlighted fixture is no longer on its displayed circuit. Refresh and retry.")
+                    elements = ElementSet()
+                    elements.Insert(fixture)
+                    circuit.RemoveFromCircuit(elements)
+            return "Removed {0} fixture-circuit link(s).".format(len(links))
         self.run_direct(transaction_name, work, True)
 
     @api_callback
@@ -1940,23 +2210,30 @@ class CircuitHub(forms.WPFWindow):
 
     @api_callback
     def on_select_rows_in_view(self, sender, args):
-        ids = List[ElementId](); count = 0
-        for pid in self.selected_real_panel_ids():
-            if doc.GetElement(as_eid(pid)) is not None: ids.Add(as_eid(pid)); count += 1
-        for cid in self.selected_circuit_ids():
-            c = doc.GetElement(as_eid(cid))
-            if c:
-                try:
-                    for el in c.Elements: ids.Add(el.Id); count += 1
-                except Exception: pass
-        for eid in self.selected_element_ids(): ids.Add(as_eid(eid)); count += 1
-        if count == 0: self.log("Highlight panel/circuit/fixture rows first."); return
-        uidoc.Selection.SetElementIds(ids)
-        try: uidoc.ShowElements(ids)
-        except Exception: pass
-        self.log("Selected {0} highlighted-row element(s) in Revit.".format(count))
+        values = set(self.selected_real_panel_ids() + self.selected_element_ids())
+        for kind, cid in [t for t in self.selected_tags() if t[0] == "circuit"]:
+            if cid not in CACHE.fixtures:
+                raise UserFacingError("Circuit is no longer available. Refresh and retry.")
+            values.update(eid for eid, label in CACHE.fixtures[cid])
+        self.select_objects(sorted(values), True)
 
-    def move_circuit_ids_to_panel(self, circuit_ids, panel_id_value, title):
+    def select_objects(self, values, show):
+        if not values:
+            self.log("No objects to select. Highlight a panel, fixture or populated circuit.")
+            return
+        if any(doc.GetElement(as_eid(value)) is None for value in values):
+            raise UserFacingError("Some highlighted elements no longer exist. Refresh and retry.")
+        ids = id_list(values)
+        uidoc.Selection.SetElementIds(ids)
+        if show:
+            try:
+                uidoc.ShowElements(ids)
+            except Exception as ex:
+                self.log("Selected {0} object(s), but Revit could not show them: {1}".format(len(values), ex))
+                return
+        self.log("Selected {0} object(s) in Revit.".format(len(values)))
+
+    def move_circuit_ids_to_panel(self, circuit_ids, panel_id_value, title, note=""):
         unique = []
         for cid in circuit_ids:
             if cid not in unique: unique.append(cid)
@@ -1968,19 +2245,25 @@ class CircuitHub(forms.WPFWindow):
             if circuit_is_on_panel(c, panel_id_value): already.append(cid)
             else: to_move.append(cid)
         if not to_move: show_warning("Circuit Hub", "All selected circuit(s) are already on panel: {0}.".format(panel_name)); return
-        msg = "Move {0} circuit(s) to panel {1}?".format(len(to_move), panel_name)
+        msg = "Move {0} circuit(s) to panel {1} (ID {2})?".format(len(to_move), panel_name, panel_id_value)
+        if note: msg += "\n\n" + note
         if already: msg += "\n\nSkipped because already on target panel: {0}".format(len(already))
-        if str(MessageBox.Show(msg, title, MessageBoxButton.YesNo, MessageBoxImage.Warning)) != "Yes": return
+        preview = "\n".join("{0} | {1} | {2} (ID {3})".format(
+            *(CACHE.circuit_details[cid] + (cid,))) for cid in to_move)
+        if not forms.alert(msg, title=title, expanded=preview, yes=True, no=True, ok=False):
+            self.log("Move cancelled.")
+            return
         def work():
             panel = doc.GetElement(as_eid(panel_id_value))
             if panel is None: raise UserFacingError("Selected panel no longer exists.")
-            moved = 0; skipped_now = 0
-            for cid in to_move:
-                c = doc.GetElement(as_eid(cid))
-                if c is None: continue
-                if circuit_is_on_panel(c, panel_id_value): skipped_now += 1; continue
-                c.SelectPanel(panel); moved += 1; self.target_circuit_id = cid
-            return "Moved {0} circuit(s) to panel {1}. Skipped {2} already on target.".format(moved, get_panel_name(panel), len(already) + skipped_now)
+            with closing(batch_rows(to_move, "Moving circuits")) as rows:
+                for cid in rows:
+                    c = doc.GetElement(as_eid(cid))
+                    if c is None:
+                        raise UserFacingError("A circuit was removed. Refresh and retry.")
+                    c.SelectPanel(panel)
+            self.target_circuit_id = to_move[-1]
+            return "Moved {0} circuit(s) to panel {1}. Skipped {2} already on target.".format(len(to_move), get_panel_name(panel), len(already))
         self.run_direct("move_circuits_to_panel", work, True)
 
     @api_callback
@@ -2000,15 +2283,81 @@ class CircuitHub(forms.WPFWindow):
     @api_callback
     def on_rename_load(self, sender, args):
         c = self.target_circuit()
-        if c is None: return
-        new_name = forms.ask_for_string(default=get_load_name(c), prompt="New load name", title="Rename Load")
-        if new_name is None: return
-        cid = element_id_value(c.Id)
+        if c is None:
+            return
+        old = load_name_parameter(c).AsString() or ""
+        new = forms.ask_for_string(default=old, prompt="New Load Name", title="Rename Load")
+        if new is None:
+            self.log("Load rename cancelled.")
+            return
+        self.rename_loads([(element_id_value(c.Id), old, new)])
+
+    @api_callback
+    def on_bulk_rename_loads(self, sender, args):
+        ids = self.selected_circuit_ids()
+        if not ids:
+            raise UserFacingError("Highlight circuit or fixture rows to rename their loads.")
+        rows = [(cid, load_name_parameter(doc.GetElement(as_eid(cid))).AsString() or "")
+                for cid in ids]
+        mode = forms.CommandSwitchWindow.show(
+            ["Find and replace", "Add prefix", "Add suffix", "Set same name"],
+            message="Edit Load Name on {0} circuit(s)".format(len(rows)))
+        if not mode:
+            self.log("Load rename cancelled.")
+            return
+        find = ""
+        prompt = "New Load Name" if mode == "Set same name" else mode
+        if mode == "Find and replace":
+            find = forms.ask_for_string(prompt="Find (literal, case-sensitive)", title=mode)
+            if find is None:
+                self.log("Load rename cancelled.")
+                return
+            if not find:
+                raise UserFacingError("Enter text to find.")
+            prompt = "Replace with (blank removes matches)"
+        value = forms.ask_for_string(prompt=prompt, title="Rename Loads")
+        if value is None:
+            self.log("Load rename cancelled.")
+            return
+        proposals = []
+        for cid, old in rows:
+            if mode == "Find and replace":
+                new = old.replace(find, value)
+            elif mode == "Add prefix":
+                new = value + old
+            elif mode == "Add suffix":
+                new = old + value
+            else:
+                new = value
+            proposals.append((cid, old, new))
+        self.rename_loads(proposals)
+
+    def rename_loads(self, proposals):
+        try:
+            changes = load_rename_plan(proposals)
+        except ValueError as ex:
+            raise UserFacingError(text_type(ex))
+        if not changes:
+            self.log("Load names are unchanged. No transaction was created.")
+            return
+        preview = u"\n".join(u"Circuit id {0}: {1} -> {2}".format(cid, old or "<blank>", new)
+                             for cid, old, new in changes)
+        if not forms.alert(
+                "Rename {0} circuit load(s) in one Undo step?\n"
+                "Expand the details to review all changes.".format(len(changes)),
+                title="Confirm Load Rename", expanded=preview, yes=True, no=True, ok=False):
+            self.log("Load rename cancelled.")
+            return
+
         def work():
-            c2 = doc.GetElement(as_eid(cid))
-            if not set_load_name(c2, new_name): raise UserFacingError("Load Name is read-only.")
-            return "Renamed target load to: {0}".format(new_name)
-        self.run_direct("rename_load", work, True)
+            if len(changes) == 1:
+                apply_load_renames(changes)
+            else:
+                with forms.ProgressBar(title="Renaming loads {value}/{max_value}",
+                                       cancellable=True) as progress:
+                    apply_load_renames(changes, progress)
+            return "Renamed {0} circuit load(s).".format(len(changes))
+        self.run_direct("Rename Loads", work, True)
 
     @api_callback
     def on_move_target_panel(self, sender, args):
@@ -2104,7 +2453,7 @@ class CircuitHub(forms.WPFWindow):
             if existing: raise UserFacingError("Add is only for uncircuited fixtures. Use Reassign for fixtures already on circuits.\n" + describe_existing_memberships(existing))
             es, count = element_set_from_ids(selected_ids)
             if count == 0: raise UserFacingError("No valid Revit-selected elements found.")
-            c.AddToCircuit(es)
+            checked_add(c, es)
             return "Added {0} uncircuited selected fixture(s) to target circuit {1}.".format(count, circuit_number(c))
         self.run_direct("add_uncircuited_revit_selection", work, True)
 
@@ -2130,19 +2479,9 @@ class CircuitHub(forms.WPFWindow):
             else: uncircuited_ids.append(eid)
         if not selected_existing_circuit_ids:
             show_warning("Circuit Hub", "None of the allowed selected elements are currently on circuits. No circuits were moved."); return
-        panel = doc.GetElement(as_eid(panel_id_value)); panel_name = get_panel_name(panel, "<selected panel>") if panel else "<selected panel>"
-        to_move = []; already = []
-        for cid in selected_existing_circuit_ids:
-            c = doc.GetElement(as_eid(cid))
-            if c is None: continue
-            if circuit_is_on_panel(c, panel_id_value): already.append(cid)
-            else: to_move.append(cid)
-        if not to_move:
-            show_warning("Circuit Hub", "All existing circuits found in the filtered selection are already assigned to panel: {0}.".format(panel_name)); return
         source_text = "highlighted panel row" if used_tool_panel else "panel picker"
-        msg = ("Move existing circuits to panel: {0}\n\nPanel source: {1}\n\nThis moves existing circuits only. It will not merge fixtures or create new circuits.\n\nExisting circuits to move: {2}\nAlready on target, skipped: {3}\nSelected elements with no existing circuit, skipped: {4}\n\nProceed?").format(panel_name, source_text, len(to_move), len(already), len(uncircuited_ids))
-        if str(MessageBox.Show(msg, "Move Existing Circuits To Panel", MessageBoxButton.YesNo, MessageBoxImage.Warning)) != "Yes": return
-        self.move_circuit_ids_to_panel(to_move, panel_id_value, "Move Existing Circuits To Panel")
+        note = "Destination from {0}. Skipping {1} uncircuited element(s).".format(source_text, len(uncircuited_ids))
+        self.move_circuit_ids_to_panel(selected_existing_circuit_ids, panel_id_value, "Move Existing Circuits To Panel", note)
 
     @api_callback
     def on_remove_revit_selection(self, sender, args):
@@ -2150,12 +2489,9 @@ class CircuitHub(forms.WPFWindow):
         if target is None: return
         selected_ids = self.current_revit_selection_ids(True, "remove from target circuit")
         target_cid = element_id_value(target.Id)
-        def work():
-            c = doc.GetElement(as_eid(target_cid)); es, count = element_set_from_ids(selected_ids)
-            if count == 0: raise UserFacingError("No valid selected elements found.")
-            c.RemoveFromCircuit(es)
-            return "Removed {0} selected fixture(s) from target circuit {1}.".format(count, circuit_number(c))
-        self.run_direct("remove_revit_selection_from_target", work, True)
+        members = set(eid for eid, label in CACHE.fixtures[target_cid])
+        self.remove_fixture_rows([("element", eid, target_cid) for eid in selected_ids if eid in members],
+                                 "remove_revit_selection_from_target")
 
     @api_callback
     def on_create_circuit(self, sender, args):
@@ -2223,7 +2559,13 @@ def main():
         APP.log("Document change listener active. Auto-refresh is controlled by the toolbar checkbox.")
     except Exception:
         APP.log("Auto-refresh subscription failed; use Refresh manually if needed.")
-    APP.Show()
+    import pyrevit
+    if int(getattr(pyrevit, "VERSION_MAJOR", 0)) >= 7:
+        APP.output = script.get_output()
+        APP.open_web()
+    else:
+        APP.btnWeb.IsEnabled = False
+        APP.Show()
 
 if __name__ == "__main__":
     main()

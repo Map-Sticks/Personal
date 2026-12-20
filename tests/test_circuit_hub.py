@@ -7,7 +7,7 @@ import sys
 import tempfile
 from types import ModuleType, SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 import xml.etree.ElementTree as ET
 
 
@@ -18,6 +18,27 @@ LIB = BUNDLE / "lib"
 spec = importlib.util.spec_from_file_location("circuit_hub_logic", LIB / "circuit_hub_logic.py")
 logic = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(logic)
+spec = importlib.util.spec_from_file_location("circuit_hub_web", LIB / "circuit_hub_web.py")
+web = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(web)
+
+
+class ExplorerTests(unittest.TestCase):
+    def test_model_text_is_data_and_round_trips(self):
+        import json
+        name = "Caf\u00e9 </script>\n\U0001f4a1"
+        encoded = web.encode(name)
+        self.assertTrue(encoded.isascii())
+        self.assertNotIn("<", encoded)
+        self.assertEqual(json.loads(encoded), name)
+
+    def test_only_scoped_requests_with_exact_ids(self):
+        request = dict(token="open", action="rename", kind="circuit", ids=[str(2**54 + 1)], changes=[["A", "B"]])
+        self.assertEqual(("rename", "circuit", [2**54 + 1], [["A", "B"]]), web.parse_request(web.encode(request), "open"))
+        for changes in (dict(token="old"), dict(kind="fixture"), dict(action="delete"),
+                        dict(ids=["1", "1"]), dict(ids=[1]), dict(ids=[]), dict(changes=[])):
+            with self.assertRaises(ValueError):
+                web.parse_request(web.encode(dict(request, **changes)), "open")
 
 
 class Id:
@@ -166,6 +187,8 @@ class CircuitHubTests(unittest.TestCase):
         module("System.Windows.Media", Brushes=Mock(), VisualTreeHelper=Mock())
         self.forms = SimpleNamespace(WPFWindow=object, alert=Mock(return_value=True),
                                      ask_for_string=Mock(), SelectFromList=Mock())
+        self.forms.ProgressBar = MagicMock()
+        self.forms.ProgressBar.return_value.__enter__.return_value.cancelled = False
         self.logger = Mock()
         self.revit = SimpleNamespace(doc=self.doc, uidoc=self.uidoc, Transaction=Transaction)
         module("pyrevit", revit=self.revit, forms=self.forms,
@@ -384,6 +407,23 @@ class CircuitHubTests(unittest.TestCase):
         self.window.rename_panels([(1, "A")])
         self.native.Start.assert_not_called()
         self.assertEqual("A", self.panels[1].value)
+
+    def test_cancel_during_panel_batch_rolls_back_first_name(self):
+        self.window.executing = True
+        self.forms.ProgressBar.return_value.__enter__.return_value.cancelled = True
+        with self.assertRaises(self.mod.UserFacingError):
+            self.window.rename_panels([(1, "DB-A"), (2, "DB-B")])
+        self.assertEqual("A", self.panels[1].value)
+        self.panels[2].param.Set.assert_not_called()
+        self.native.RollBack.assert_called_once()
+
+    def test_web_rename_checks_original_values_before_confirmation(self):
+        self.window.web = Mock()
+        self.window.queue_web_command("rename", "panel", [1, 2], [["A", "DB-A"], ["Old", "DB-B"]])
+        self.window.execute_pending_external_event(self.app)
+        self.mod.show_warning.assert_called_once()
+        self.forms.alert.assert_not_called()
+        self.native.Start.assert_not_called()
 
     def test_duplicate_and_readonly_preflight_do_not_write(self):
         self.window.executing = True
@@ -616,7 +656,10 @@ class CircuitHubTests(unittest.TestCase):
         self.window.expanded_panel_ids = set()
         self.window.expanded_circuit_ids = set()
         self.window.build_list = Mock()
+        self.window.tbSearch = SimpleNamespace(Text="old filter")
+        self.window.reset_filters = Mock()
         self.window.on_show_target_only(None, None)
+        self.window.reset_filters.assert_called_once()
         self.assertEqual({("unassigned", "<No Level>")}, self.window.expanded_panel_ids)
 
     def use_fake_id_list(self):
@@ -671,7 +714,7 @@ class CircuitHubTests(unittest.TestCase):
         w.lbItems = SimpleNamespace(Items=Items(), SelectedItems=[])
         w.make_item = lambda text, tag: SimpleNamespace(text=text, Tag=tag)
         w.tbSearch = SimpleNamespace(Text=search)
-        for name in ("txtPanel", "txtCircuit", "txtLoad", "txtSelectedSummary"):
+        for name in ("txtPanel", "txtCircuit", "txtLoad", "txtSelectedSummary", "txtSummary"):
             setattr(w, name, SimpleNamespace(Text=""))
         w.selected_tags = Mock(return_value=[])
         w.pending_select_tags = []
@@ -699,6 +742,35 @@ class CircuitHubTests(unittest.TestCase):
     def test_search_matches_panel_family_or_type(self):
         rows = self.build_rows(self.mod.ALL_FAMILIES, self.mod.ALL_TYPES, search="switchboard")
         self.assertEqual(["- PANEL  B (0)   |   Switchboard : 400A"], rows)
+
+    def test_search_opens_parent_of_matching_circuit_id(self):
+        rows = self.build_rows(self.mod.ALL_FAMILIES, self.mod.ALL_TYPES, "60")
+        self.assertEqual(2, len(rows))
+        self.assertIn("CIRCUIT  [2]", rows[1])
+
+    def test_web_select_is_queued_and_checks_active_document(self):
+        self.window.web = Mock()
+        self.window.queue_web_command("select", "panel", [1])
+        self.uidoc.Selection.SetElementIds.assert_not_called()
+        self.window.execute_pending_external_event(SimpleNamespace(ActiveUIDocument=None))
+        self.uidoc.Selection.SetElementIds.assert_not_called()
+        self.mod.show_warning.assert_called_once()
+
+    def test_fixture_row_does_not_select_siblings(self):
+        self.use_fake_id_list()
+        self.window.executing = True
+        self.mod.CACHE.fixtures = {50: [(1, "First"), (2, "Second")]}
+        self.window.selected_tags.return_value = [("element", 1, 50)]
+        self.window.on_select_rows_in_view(None, None)
+        self.assertEqual([1], [eid.Value for eid in self.uidoc.Selection.SetElementIds.call_args.args[0]])
+
+    def test_failed_add_rolls_back(self):
+        circuit = Mock()
+        circuit.AddToCircuit.return_value = False
+        with self.assertRaises(self.mod.UserFacingError):
+            self.mod.run_transaction("add", lambda: self.mod.checked_add(circuit, Mock()))
+        self.native.RollBack.assert_called_once()
+        self.native.Commit.assert_not_called()
 
     def test_select_panels_in_model_selects_real_panels_without_moving_view(self):
         self.use_fake_id_list()

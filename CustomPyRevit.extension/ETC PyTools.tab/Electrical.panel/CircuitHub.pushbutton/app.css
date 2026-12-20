@@ -1,0 +1,249 @@
+/* Scoped to the WebView workspace, including overrides for pyRevit output tables. */
+.etc-hub {
+    --ink: #182f46;
+    --muted: #53697c;
+    --line: #d8e2ea;
+    --blue: #125caa;
+    --wash: #e6f1ff;
+    position: fixed;
+    inset: 0;
+    z-index: 100;
+    display: flex;
+    flex-direction: column;
+    overflow: auto;
+    background: #f2f6fa;
+    color: var(--ink);
+    color-scheme: light;
+    font: 14px/1.4 "Segoe UI", Arial, sans-serif;
+    text-align: left;
+    overflow-wrap: anywhere;
+    accent-color: var(--blue);
+}
+.etc-hub *, .etc-hub *::before, .etc-hub *::after { box-sizing: border-box; }
+.etc-hub > * { flex: none; }
+.etc-hub h1, .etc-hub h2 {
+    margin: 0;
+    padding: 0;
+    border: none;
+    color: inherit;
+    font: 650 16px/1.35 "Segoe UI", Arial, sans-serif;
+}
+.etc-hub h1 { font-size: 20px; letter-spacing: -.4px; }
+.etc-hub button, .etc-hub input, .etc-hub select {
+    margin: 0;
+    border: 1px solid #bacad8;
+    border-radius: 6px;
+    background: white;
+    box-shadow: none;
+    color: var(--ink);
+    font: inherit;
+    min-width: 0;
+    min-height: 34px;
+    padding: 5px 10px;
+}
+.etc-hub button, .etc-hub select { cursor: pointer; }
+.etc-hub button { font-weight: 600; }
+.etc-hub button:disabled { cursor: default; color: #687989; background: #edf1f5; border-color: transparent; }
+.etc-hub button:enabled:hover { background: #eff6ff; color: var(--blue); border-color: #92b8de; }
+.etc-hub button.hub-primary:enabled { background: var(--blue); border-color: var(--blue); color: white; }
+.etc-hub button.hub-primary:enabled:hover { background: #0a4788; }
+.etc-hub button.hub-link:enabled { color: var(--blue); background: transparent; border-color: transparent; }
+.etc-hub button.hub-link:enabled:hover { text-decoration: underline; }
+.etc-hub input[type="checkbox"] {
+    flex: none;
+    width: 16px;
+    height: 16px;
+    min-height: 0;
+    margin: 0;
+    vertical-align: middle;
+    cursor: pointer;
+}
+.etc-hub :focus-visible { outline: 2px solid #077ac2; outline-offset: 1px; }
+.etc-hub .hub-header, .etc-hub .hub-actions, .etc-hub .hub-filters {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 12px 18px;
+}
+.etc-hub .hub-header { background: white; border-bottom: 1px solid var(--line); }
+.etc-hub .hub-project { flex: 1 1 150px; min-width: 0; border-left: 4px solid #10857c; padding-left: 12px; }
+.etc-hub .hub-sub, .etc-hub .hub-id {
+    display: block;
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 400;
+    margin-top: 2px;
+}
+.etc-hub .hub-project .hub-sub { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.etc-hub .hub-filters input { flex: 1 1 245px; }
+.etc-hub .hub-filters select { flex: 0 1 155px; }
+.etc-hub .hub-workspace {
+    flex: 1;
+    min-height: 235px;
+    display: grid;
+    grid-template-columns: clamp(215px, 29%, 365px) minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+    gap: 12px;
+    padding: 0 18px 14px;
+}
+.etc-hub .hub-card {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    overflow: hidden;
+    background: white;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    box-shadow: 0 2px 4px #18334c08;
+}
+.etc-hub .hub-heading {
+    flex: none;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    min-height: 66px;
+    max-height: 40%;
+    overflow: auto;
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--line);
+}
+.etc-hub .hub-scroll { min-height: 0; overflow: auto; scroll-padding-top: 40px; }
+.etc-hub .hub-panels { padding: 6px; scroll-padding-top: 4px; }
+.etc-hub .hub-panel, .etc-hub button.hub-open {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+.etc-hub .hub-panel { border-radius: 6px; padding: 2px 3px 2px 10px; }
+.etc-hub button.hub-open {
+    flex: 1;
+    justify-content: space-between;
+    background: transparent;
+    padding: 9px 6px;
+    border: none;
+    text-align: left;
+}
+.etc-hub .hub-panel:hover { background: #f2f7fc; }
+.etc-hub .hub-panel:has([aria-current]) { background: var(--wash); box-shadow: inset 3px 0 var(--blue); }
+.etc-hub button[aria-current] { color: var(--blue); }
+.etc-hub .hub-badge {
+    flex: none;
+    padding: 2px 7px;
+    border-radius: 10px;
+    background: #e8eef3;
+    color: #3d566d;
+    font-size: 12px;
+}
+.etc-hub [aria-current] .hub-badge { background: var(--blue); color: white; }
+.etc-hub table {
+    display: table;
+    table-layout: fixed;
+    border-collapse: separate;
+    border-spacing: 0;
+    margin: 0;
+    width: 100%;
+    border: none;
+    font: inherit;
+    color: inherit;
+}
+.etc-hub table tr, .etc-hub table td, .etc-hub table th {
+    background: white;
+    border: none;
+    color: inherit;
+    white-space: normal;
+    text-align: left;
+}
+.etc-hub table td, .etc-hub table th {
+    padding: 10px 8px;
+    vertical-align: middle;
+    border-bottom: 1px solid #e6edf3;
+}
+.etc-hub table th {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    font-size: 12px;
+    color: #455f75;
+    background: #f5f8fb;
+}
+.etc-hub th:first-child, .etc-hub td:first-child { width: 40px; text-align: center; }
+.etc-hub th:nth-child(2) { width: 26%; }
+.etc-hub th:last-child, .etc-hub td:last-child { width: 82px; text-align: center; }
+.etc-hub tr:hover > td { background: #f7fafc; }
+.etc-hub tr:has(> td > input:checked) > td, .etc-hub .hub-fixtures label:has(:checked) { background: var(--wash); }
+.etc-hub .hub-toggle {
+    background: #e5f5f2;
+    border-color: transparent;
+    color: #07645d;
+    padding: 3px 8px;
+    min-width: 54px;
+    min-height: 28px;
+}
+.etc-hub .hub-toggle::after {
+    content: "";
+    display: inline-block;
+    width: 7px;
+    height: 7px;
+    margin: 0 0 3px 9px;
+    border: solid currentColor;
+    border-width: 0 2px 2px 0;
+    transform: rotate(45deg);
+}
+.etc-hub .hub-toggle[aria-expanded=true]::after { transform: rotate(225deg); margin-bottom: 0; }
+.etc-hub table .hub-detail td { padding: 0; text-align: left; }
+.etc-hub .hub-fixtures { padding: 4px 8px 4px 30px; background: #f3f8fa; border-left: 3px solid #10857c; }
+.etc-hub .hub-fixtures label { display: flex; gap: 10px; padding: 8px; align-items: center; cursor: pointer; }
+.etc-hub .hub-fixtures label:hover { background: white; }
+.etc-hub .hub-fixtures .hub-id { margin-left: auto; }
+.etc-hub .hub-empty { padding: 32px 16px; text-align: center; color: var(--muted); }
+.etc-hub .hub-actions { border-top: 1px solid var(--line); background: white; }
+.etc-hub .hub-summary { flex: 1 1 145px; font-weight: 600; }
+.etc-hub .hub-status { color: #40586e; font-size: 12px; padding: 6px 18px; max-height: 80px; overflow: auto; }
+.etc-hub .hub-rename {
+    width: min(800px, 94vw);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 20px;
+    color: var(--ink);
+    box-shadow: 0 12px 46px #10284040;
+}
+.etc-hub .hub-rename::backdrop { background: #142b4470; }
+.etc-hub .hub-transform { display: flex; gap: 6px; flex-wrap: wrap; margin: 14px 0; }
+.etc-hub .hub-transform input { flex: 1 1 105px; min-width: 0; width: 105px; }
+.etc-hub .hub-proposals { max-height: 48vh; overflow-y: auto; }
+.etc-hub .hub-proposals label {
+    display: grid;
+    grid-template-columns: 2fr 3fr;
+    align-items: center;
+    gap: 14px;
+    padding: 9px 4px;
+    border-top: 1px solid var(--line);
+}
+.etc-hub .hub-proposals input { width: 100%; min-width: 0; }
+.etc-hub .hub-rename .hub-actions { padding: 14px 0 0; }
+.etc-hub .hub-rename .hub-summary { color: #ab3427; }
+@media (max-width: 800px), (max-height: 560px) {
+    .etc-hub { font-size: 13px; }
+    .etc-hub .hub-header, .etc-hub .hub-filters, .etc-hub .hub-actions { gap: 5px; padding: 7px 9px; }
+    .etc-hub .hub-workspace { padding: 0 9px 8px; gap: 7px; }
+    .etc-hub .hub-filters select { flex: 1 1 110px; }
+    .etc-hub button, .etc-hub input, .etc-hub select { min-height: 30px; padding: 4px 7px; }
+    .etc-hub .hub-heading { min-height: 48px; padding: 6px 10px; }
+}
+@media (max-width: 640px) {
+    .etc-hub .hub-workspace {
+        grid-template-columns: minmax(0, 1fr);
+        grid-template-rows: clamp(105px, 25%, 160px) minmax(0, 1fr);
+        min-height: 330px;
+    }
+    .etc-hub nav .hub-heading { min-height: 30px; font-size: 13px; }
+    .etc-hub .hub-panels { padding: 2px 5px; }
+    .etc-hub button.hub-open { padding: 4px; }
+    .etc-hub .hub-open .hub-sub { display: inline; margin-left: 8px; }
+    .etc-hub .hub-filters input { flex-basis: 100%; }
+    .etc-hub .hub-project { flex-basis: 100%; display: flex; align-items: center; gap: 10px; }
+    .etc-hub h1 { flex: none; font-size: 17px; }
+    .etc-hub table td, .etc-hub table th { padding: 7px 4px; }
+    .etc-hub th:last-child, .etc-hub td:last-child { width: 66px; }
+}

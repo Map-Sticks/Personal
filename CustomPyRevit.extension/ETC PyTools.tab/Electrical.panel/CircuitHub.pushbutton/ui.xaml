@@ -1,111 +1,339 @@
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Circuit Hub" Height="980" Width="1480"
-        MinHeight="820" MinWidth="1200"
+        Title="Circuit Hub" Width="1260" Height="800" MinWidth="940" MinHeight="560"
         WindowStartupLocation="CenterScreen" ResizeMode="CanResize"
-        ShowInTaskbar="False" Topmost="False">
+        ShowInTaskbar="False" Topmost="False" UseLayoutRounding="True"
+        Background="#F2F5F9" Foreground="#182C44" FontFamily="Segoe UI" FontSize="13">
   <Window.Resources>
-    <SolidColorBrush x:Key="{x:Static SystemColors.InactiveSelectionHighlightBrushKey}" Color="#FFB8D6FB"/>
-    <SolidColorBrush x:Key="{x:Static SystemColors.InactiveSelectionHighlightTextBrushKey}" Color="#FF000000"/>
+    <SolidColorBrush x:Key="{x:Static SystemColors.InactiveSelectionHighlightBrushKey}" Color="#B8D6FB"/>
+    <SolidColorBrush x:Key="{x:Static SystemColors.InactiveSelectionHighlightTextBrushKey}" Color="#102840"/>
+    <SolidColorBrush x:Key="Line" Color="#D1DCE7"/>
+    <SolidColorBrush x:Key="Accent" Color="#095EA8"/>
+    <Style x:Key="Card" TargetType="Border">
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="BorderBrush" Value="{StaticResource Line}"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="6"/>
+    </Style>
+    <Style x:Key="Heading" TargetType="TextBlock">
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="FontSize" Value="15"/>
+      <Setter Property="Margin" Value="2,0,2,5"/>
+    </Style>
+    <Style x:Key="Hint" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="#475E75"/>
+      <Setter Property="TextWrapping" Value="Wrap"/>
+      <Setter Property="Margin" Value="2,0,2,8"/>
+    </Style>
+    <Style TargetType="Button">
+      <Setter Property="Background" Value="#FBFCFE"/>
+      <Setter Property="Foreground" Value="#163655"/>
+      <Setter Property="BorderBrush" Value="#B6C7D8"/>
+      <Setter Property="MinHeight" Value="30"/>
+      <Setter Property="Margin" Value="2"/>
+      <Setter Property="Padding" Value="8,4"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="1" CornerRadius="4" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" RecognizesAccessKey="True"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter Property="Background" Value="#E1F0FF"/>
+                <Setter Property="Foreground" Value="#073C70"/>
+                <Setter Property="BorderBrush" Value="{StaticResource Accent}"/>
+              </Trigger>
+              <Trigger Property="IsPressed" Value="True">
+                <Setter Property="Background" Value="#C7E2FC"/>
+                <Setter Property="Foreground" Value="#073C70"/>
+              </Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True">
+                <Setter Property="BorderBrush" Value="#092C55"/>
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter Property="Background" Value="#EEF2F6"/>
+                <Setter Property="Foreground" Value="#647384"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="Primary" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+      <Setter Property="Background" Value="{StaticResource Accent}"/>
+      <Setter Property="BorderBrush" Value="{StaticResource Accent}"/>
+      <Setter Property="Foreground" Value="White"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+    </Style>
+    <Style x:Key="Remove" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+      <Setter Property="Foreground" Value="#9A302C"/>
+      <Setter Property="BorderBrush" Value="#E1BCB9"/>
+    </Style>
+    <Style TargetType="TextBox">
+      <Setter Property="MinHeight" Value="30"/>
+      <Setter Property="Padding" Value="5,2"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+      <Setter Property="BorderBrush" Value="#AABDD0"/>
+      <Style.Triggers>
+        <Trigger Property="IsKeyboardFocused" Value="True">
+          <Setter Property="BorderBrush" Value="{StaticResource Accent}"/>
+        </Trigger>
+      </Style.Triggers>
+    </Style>
+    <Style TargetType="ComboBox">
+      <Setter Property="MinHeight" Value="30"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+    </Style>
+    <Style TargetType="Label">
+      <Setter Property="Padding" Value="0,0,0,4"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Foreground" Value="#344E68"/>
+    </Style>
+    <Style TargetType="TabItem">
+      <Setter Property="Padding" Value="12,6"/>
+      <Style.Triggers>
+        <Trigger Property="IsSelected" Value="True">
+          <Setter Property="Foreground" Value="{StaticResource Accent}"/>
+          <Setter Property="FontWeight" Value="SemiBold"/>
+        </Trigger>
+      </Style.Triggers>
+    </Style>
+    <Style TargetType="ScrollViewer" x:Key="TabBody">
+      <Setter Property="VerticalScrollBarVisibility" Value="Auto"/>
+      <Setter Property="HorizontalScrollBarVisibility" Value="Disabled"/>
+      <Setter Property="Padding" Value="10"/>
+      <Setter Property="Foreground" Value="#182C44"/>
+      <Setter Property="FontWeight" Value="Normal"/>
+    </Style>
+    <Style TargetType="Separator">
+      <Setter Property="Margin" Value="2,10"/>
+      <Setter Property="Background" Value="{StaticResource Line}"/>
+    </Style>
   </Window.Resources>
-  <Grid Margin="10">
-    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="110"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-    <StackPanel Grid.Row="0" Margin="0,0,0,8">
-    <DockPanel Margin="0,0,0,6" LastChildFill="True">
-      <Button Name="btnRefresh" Content="Refresh" Width="80" Margin="0,0,6,0" DockPanel.Dock="Left"/>
-      <Button Name="btnUndoLast" Content="Undo last" Width="85" Margin="0,0,6,0" DockPanel.Dock="Left"/>
-      <Button Name="btnLocateRevitSelection" Content="Locate selection" Width="120" Margin="0,0,6,0" DockPanel.Dock="Left"/>
-      <Button Name="btnShowAllPanels" Content="Open all" Width="80" Margin="0,0,6,0" DockPanel.Dock="Left"/>
-      <Button Name="btnShowTargetOnly" Content="Target only" Width="85" Margin="0,0,6,0" DockPanel.Dock="Left"/>
-      <Button Name="btnExpandSelected" Content="Expand" Width="75" Margin="0,0,6,0" DockPanel.Dock="Left"/>
-      <Button Name="btnCollapseSelected" Content="Collapse" Width="80" Margin="0,0,12,0" DockPanel.Dock="Left"/>
-      <Button Name="btnClose" Content="Close" Width="70" Margin="8,0,0,0" DockPanel.Dock="Right"/>
-      <CheckBox Name="chkShowEmptyPanels" Content="Show empty panels" VerticalAlignment="Center" Margin="0,0,8,0" DockPanel.Dock="Left"/>
-      <CheckBox Name="chkAutoRefresh" Content="Auto refresh" VerticalAlignment="Center" Margin="0,0,12,0" DockPanel.Dock="Left"/>
-      <TextBlock Text="Search:" VerticalAlignment="Center" Margin="0,0,6,0" DockPanel.Dock="Left"/>
-      <TextBox Name="tbSearch" VerticalContentAlignment="Center" ToolTip="Matches panel name, panel family/type, or circuit"/>
+
+  <Grid Margin="12,8,12,6">
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="*"/>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="Auto"/>
+    </Grid.RowDefinitions>
+    <DockPanel Margin="2,0,0,8">
+      <TextBlock DockPanel.Dock="Left" Text="Circuit Hub" FontSize="22" FontWeight="SemiBold"
+                 Margin="0,0,16,0" VerticalAlignment="Center"/>
+      <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+        <CheckBox Name="chkAutoRefresh" Content="Auto refresh" VerticalAlignment="Center" Margin="8,0,10,0"
+                  ToolTip="Refresh after document changes. Turn off for large models."/>
+        <Button Name="btnRefresh" Content="Refresh" Style="{StaticResource Primary}"/>
+        <Button Name="btnUndoLast" Content="Undo in Revit" ToolTip="Undo the last Revit operation, even if it was outside Circuit Hub."/>
+        <Button Name="btnWeb" Content="Web explorer"/>
+        <Button Name="btnClose" Content="Close" Margin="12,2,0,2"/>
+      </StackPanel>
+      <TextBlock Name="txtSummary" VerticalAlignment="Center" Foreground="#475E75" TextTrimming="CharacterEllipsis"
+                 ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
     </DockPanel>
-    <StackPanel Orientation="Horizontal">
-      <TextBlock Text="Level:" VerticalAlignment="Center" Margin="0,0,6,0"/>
-      <ComboBox Name="cmbLevelFilter" Width="170" Margin="0,0,12,0"/>
-      <TextBlock Text="Panel family:" VerticalAlignment="Center" Margin="0,0,6,0"/>
-      <ComboBox Name="cmbFamilyFilter" Width="260" Margin="0,0,12,0" ToolTip="Show only panels of this family. Hides unassigned groups while active."/>
-      <TextBlock Text="Panel type:" VerticalAlignment="Center" Margin="0,0,6,0"/>
-      <ComboBox Name="cmbTypeFilter" Width="220" Margin="0,0,12,0" ToolTip="Types of the selected family (or all families)."/>
-      <Button Name="btnClearPanelFilters" Content="Clear filters" Width="90"/>
-    </StackPanel>
-    </StackPanel>
-    <Grid Grid.Row="1">
-      <Grid.ColumnDefinitions><ColumnDefinition Width="*" MinWidth="560"/><ColumnDefinition Width="8"/><ColumnDefinition Width="520" MinWidth="500"/></Grid.ColumnDefinitions>
-      <GroupBox Grid.Column="0" Header="Panels / Circuits / Fixtures - yellow groups = powered circuits with no panel, grouped by fixture level; Auto refresh can be off for large models">
-        <ListBox Name="lbItems" Margin="6" SelectionMode="Extended" AllowDrop="True"/>
-      </GroupBox>
-      <GridSplitter Grid.Column="1" Width="5" HorizontalAlignment="Center" VerticalAlignment="Stretch" Background="#DDD"/>
-      <TabControl Grid.Column="2" Margin="8,0,0,0">
-        <TabItem Header="Actions"><StackPanel Margin="8">
-          <TextBlock Text="Target circuit" FontWeight="Bold" Margin="0,0,0,4"/>
-          <TextBlock Name="txtPanel" Text="Target panel: -" TextWrapping="Wrap" Margin="0,0,0,2"/>
-          <TextBlock Name="txtCircuit" Text="Target circuit: -" TextWrapping="Wrap" Margin="0,0,0,2"/>
-          <TextBlock Name="txtLoad" Text="Target load: -" TextWrapping="Wrap" Margin="0,0,0,8"/>
-          <UniformGrid Columns="2" Margin="0,0,0,8">
-            <Button Name="btnSelectRowsInView" Content="Rows: Select in Revit" Height="30" Margin="2" ToolTip="Select and show highlighted panels, circuit fixtures, and fixture rows in Revit."/>
-            <Button Name="btnMoveSelectedCircuits" Content="Rows: Move circuits" Height="30" Margin="2"/>
-            <Button Name="btnRemoveSelectedFixtureRows" Content="Rows: Remove fixtures" Height="30" Margin="2"/>
-            <Button Name="btnRenameLoad" Content="Target: Rename load" Height="30" Margin="2"/>
-            <Button Name="btnMoveTargetPanel" Content="Target: Move via list" Height="30" Margin="2"/>
-            <Button Name="btnCreateSchedule" Content="Create panel schedule" Height="30" Margin="2"/>
-            <Button Name="btnSelectPanelsInModel" Content="Panels: Select in model" Height="30" Margin="2" ToolTip="Select highlighted panel rows in Revit without changing the view, then edit them in the Properties palette."/>
-            <Button Name="btnShowPanelsInView" Content="Panels: Show in Revit" Height="30" Margin="2" ToolTip="Select highlighted panel rows and move the Revit view to show them."/>
-          </UniformGrid>
-          <TextBlock Text="Revit selection actions" FontWeight="Bold" Margin="0,8,0,4"/>
-          <UniformGrid Columns="1">
-            <Button Name="btnAddRevitSelection" Content="Add selected to target circuit (uncircuited only)" Height="32" Margin="2"/>
-            <Button Name="btnReassignRevitSelection" Content="Reassign selected to target circuit" Height="32" Margin="2"/>
-            <Button Name="btnMoveCircuitsToPanel" Content="Move selected fixture circuits to panel..." Height="32" Margin="2"/>
-            <Button Name="btnPickPanelInView" Content="Move selected fixture circuits to picked panel in view..." Height="32" Margin="2"/>
-            <Button Name="btnRemoveRevitSelection" Content="Remove selected from target circuit" Height="32" Margin="2"/>
-            <Button Name="btnRemoveSelectionFromAllCircuits" Content="Quick: Remove selected from all circuits" Height="32" Margin="2"/>
-            <Button Name="btnCreateCircuit" Content="Create new circuit from selected / panel" Height="32" Margin="2"/>
-          </UniformGrid>
-        </StackPanel></TabItem>
-        <TabItem Header="Panels"><StackPanel Margin="8">
-          <TextBlock Text="Rename panels" FontWeight="Bold" Margin="0,0,0,6"/>
-          <TextBlock Text="Highlight real PANEL rows in the tree. Enable Show empty panels to include panels without circuits. Unassigned groups are not panels." TextWrapping="Wrap" Margin="0,0,0,8"/>
-          <Button Name="btnRenamePanel" Content="Rename one highlighted panel..." Height="32" Margin="0,0,0,12"/>
-          <TextBlock Text="To edit other panel properties, highlight panel rows and use Actions &gt; Panels: Select in model, then use the Revit Properties palette." TextWrapping="Wrap" Foreground="#555" Margin="0,0,0,12"/>
-          <TextBlock Text="Bulk rename highlighted panels" FontWeight="Bold" Margin="0,0,0,6"/>
-          <TextBlock Text="Find (literal, case-sensitive; blank skips replacement)"/>
-          <TextBox Name="tbPanelFind" Margin="0,4,0,8"/>
-          <TextBlock Text="Replace with (may be blank)"/>
-          <TextBox Name="tbPanelReplace" Margin="0,4,0,8"/>
-          <TextBlock Text="Prefix"/>
-          <TextBox Name="tbPanelPrefix" Margin="0,4,0,8"/>
-          <TextBlock Text="Suffix"/>
-          <TextBox Name="tbPanelSuffix" Margin="0,4,0,8"/>
-          <Button Name="btnBulkRenamePanels" Content="Preview bulk rename..." Height="32" Margin="0,4,0,8"/>
-          <TextBlock Text="Replacement is applied first, then prefix and suffix. Expand confirmation details to review every change. Blank or duplicate names are blocked. Cancel makes no changes; confirmation uses one undoable transaction." TextWrapping="Wrap" Foreground="#555"/>
-        </StackPanel></TabItem>
-        <TabItem Header="Filter"><StackPanel Margin="8">
-          <TextBlock Text="Category / fixture filter" FontWeight="Bold" Margin="0,0,0,6"/>
-          <CheckBox Name="chkCategoryFilter" Content="Enable category filter before Revit-selection actions" Margin="0,0,0,6"/>
-          <TextBlock Name="txtCategoryFilterSummary" Text="Category filter: -" TextWrapping="Wrap" Foreground="#555" Margin="0,0,0,6"/>
-          <Button Name="btnCategoryFilter" Content="Category filter..." Height="30" Margin="0,0,0,6"/>
-          <Button Name="btnApplyCategoryFilter" Content="Apply filter to current Revit selection" Height="30"/>
-          <Separator Margin="0,12,0,12"/>
-          <TextBlock Text="Workflow" FontWeight="Bold"/>
-          <TextBlock Text="Select mixed items in Revit, apply filter or run an action. Disallowed categories are unselected and only allowed fixtures are processed." TextWrapping="Wrap" Margin="0,4,0,0"/>
-        </StackPanel></TabItem>
-        <TabItem Header="Info"><StackPanel Margin="8">
-          <TextBlock Text="Selection rules" FontWeight="Bold" Margin="0,0,0,4"/>
-          <TextBlock Text="Highlighted rows in the list are separate from the Revit model selection." TextWrapping="Wrap"/>
-          <TextBlock Text="Move selected fixture circuits to picked panel in view: select fixtures/outlets in the model, click the button, then pick the target panel in the view. It moves existing circuits only." TextWrapping="Wrap" Margin="0,4,0,0"/>
-          <TextBlock Text="Inline + next to a circuit adds/reassigns currently selected Revit fixtures to that circuit." TextWrapping="Wrap" Margin="0,4,0,0"/>
-          <TextBlock Text="Inline - next to a fixture removes that fixture from its circuit." TextWrapping="Wrap" Margin="0,4,0,0"/>
-          <TextBlock Name="txtSelectedSummary" Text="Highlighted rows: 0 circuit row(s), 0 fixture row(s)." Foreground="#555" Margin="0,10,0,0" TextWrapping="Wrap"/>
-        </StackPanel></TabItem>
+    <Border Grid.Row="1" Style="{StaticResource Card}" Padding="12,8,12,10" Margin="0,0,0,10">
+      <Grid>
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="2*" MinWidth="230"/>
+          <ColumnDefinition Width="*"/>
+          <ColumnDefinition Width="1.4*"/>
+          <ColumnDefinition Width="1.3*"/>
+          <ColumnDefinition Width="Auto"/>
+        </Grid.ColumnDefinitions>
+        <StackPanel Margin="0,0,12,0">
+          <Label Content="Search" Target="{Binding ElementName=tbSearch}"/>
+          <Grid>
+            <TextBox Name="tbSearch" AutomationProperties.Name="Search panels, circuits and element IDs"
+                     ToolTip="Search panel names, families, types, circuits or element IDs."/>
+            <TextBlock Text="Panels, circuits, element IDs..." VerticalAlignment="Center" Margin="8,0"
+                       IsHitTestVisible="False" Foreground="#536A80">
+              <TextBlock.Style>
+                <Style TargetType="TextBlock">
+                  <Setter Property="Visibility" Value="Collapsed"/>
+                  <Style.Triggers>
+                    <DataTrigger Binding="{Binding Text, ElementName=tbSearch}" Value="">
+                      <Setter Property="Visibility" Value="Visible"/>
+                    </DataTrigger>
+                  </Style.Triggers>
+                </Style>
+              </TextBlock.Style>
+            </TextBlock>
+          </Grid>
+        </StackPanel>
+        <StackPanel Grid.Column="1" Margin="0,0,12,0">
+          <Label Content="Level" Target="{Binding ElementName=cmbLevelFilter}"/>
+          <ComboBox Name="cmbLevelFilter"/>
+        </StackPanel>
+        <StackPanel Grid.Column="2" Margin="0,0,12,0">
+          <Label Content="Panel family" Target="{Binding ElementName=cmbFamilyFilter}"/>
+          <ComboBox Name="cmbFamilyFilter" ToolTip="Filtering by family or type hides unassigned groups."/>
+        </StackPanel>
+        <StackPanel Grid.Column="3" Margin="0,0,12,0">
+          <Label Content="Panel type" Target="{Binding ElementName=cmbTypeFilter}"/>
+          <ComboBox Name="cmbTypeFilter" ToolTip="Types in the selected family, or all families."/>
+        </StackPanel>
+        <Button Grid.Column="4" Name="btnClearPanelFilters" Content="Clear filters" VerticalAlignment="Bottom"
+                Margin="0" ToolTip="Reset level, panel family and panel type."/>
+      </Grid>
+    </Border>
+
+    <Grid Grid.Row="2">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="1.85*" MinWidth="440"/>
+        <ColumnDefinition Width="10"/>
+        <ColumnDefinition Width="*" MinWidth="392"/>
+      </Grid.ColumnDefinitions>
+      <Border Style="{StaticResource Card}" Padding="10,8">
+        <DockPanel>
+          <DockPanel DockPanel.Dock="Top" Margin="2,0,2,5">
+            <CheckBox DockPanel.Dock="Right" Name="chkShowEmptyPanels" Content="Show empty panels" VerticalAlignment="Center"/>
+            <TextBlock Text="Panels and circuits" Style="{StaticResource Heading}" Margin="0"/>
+          </DockPanel>
+          <WrapPanel DockPanel.Dock="Top" Margin="0,0,0,6">
+            <Button Name="btnLocateRevitSelection" Content="Locate Revit selection"/>
+            <Button Name="btnShowAllPanels" Content="Open all panels"/>
+            <Button Name="btnShowTargetOnly" Content="Target only" ToolTip="Collapse other branches and highlight the target circuit."/>
+            <Button Name="btnExpandSelected" Content="Expand" ToolTip="Expand highlighted rows."/>
+            <Button Name="btnCollapseSelected" Content="Collapse" ToolTip="Collapse highlighted rows."/>
+          </WrapPanel>
+          <WrapPanel DockPanel.Dock="Bottom" Margin="2,6,2,0">
+            <Border Background="LemonChiffon" CornerRadius="3" Padding="5,2" Margin="0,0,8,0">
+              <TextBlock Text="No panel · grouped by fixture level" Foreground="#654F08" FontSize="12"/>
+            </Border>
+            <TextBlock Text="Ctrl or Shift to select multiple rows" Foreground="#475E75" VerticalAlignment="Center" FontSize="12"/>
+          </WrapPanel>
+          <ListBox Name="lbItems" SelectionMode="Extended" AllowDrop="True" BorderBrush="{StaticResource Line}"
+                   AutomationProperties.Name="Panels, circuits and fixtures" ScrollViewer.HorizontalScrollBarVisibility="Auto">
+            <ListBox.Resources>
+              <!-- Script-created inline buttons have their own compact dimensions. -->
+              <Style TargetType="Button"/>
+            </ListBox.Resources>
+          </ListBox>
+        </DockPanel>
+      </Border>
+      <GridSplitter Grid.Column="1" Width="6" HorizontalAlignment="Center" VerticalAlignment="Stretch"
+                    Background="#CCD8E4" ResizeDirection="Columns" AutomationProperties.Name="Resize command pane"/>
+      <TabControl Name="workspaceTabs" Grid.Column="2" BorderBrush="{StaticResource Line}" Background="White" Padding="0">
+        <TabItem Header="Actions">
+          <ScrollViewer Style="{StaticResource TabBody}">
+            <StackPanel>
+              <Border Background="#EAF4FF" CornerRadius="5" Padding="10,7" Margin="2,0,2,5">
+                <StackPanel>
+                  <TextBlock Name="txtPanel" Text="Target panel: -" TextWrapping="Wrap"/>
+                  <TextBlock Name="txtCircuit" Text="Target circuit: -" TextWrapping="Wrap" FontWeight="SemiBold" Foreground="#084E88"/>
+                  <TextBlock Name="txtLoad" Text="Target load: -" TextWrapping="Wrap"/>
+                </StackPanel>
+              </Border>
+              <UniformGrid Columns="2">
+                <Button Name="btnRenameLoad" Content="Rename target load..."/>
+                <Button Name="btnMoveTargetPanel" Content="Move target to panel..."/>
+              </UniformGrid>
+              <Separator/>
+              <TextBlock Text="Highlighted rows" Style="{StaticResource Heading}"/>
+              <TextBlock Name="txtSelectedSummary" Text="No rows highlighted." Style="{StaticResource Hint}"/>
+              <UniformGrid Columns="2">
+                <Button Name="btnSelectRowsInView" Content="Show rows in Revit" Style="{StaticResource Primary}"
+                        ToolTip="Select and show highlighted panels, fixtures on highlighted circuits and individual fixture rows."/>
+                <Button Name="btnCopyIds" Content="Copy row IDs"/>
+                <Button Name="btnSelectSystems" Content="Select circuit objects"/>
+                <Button Name="btnBulkLoads" Content="Batch rename loads..."
+                        ToolTip="Rename each circuit once from highlighted circuits or fixtures. Replace text, add a prefix or suffix, or set one name."/>
+                <Button Name="btnMoveSelectedCircuits" Content="Move circuits..."/>
+                <Button Name="btnRemoveSelectedFixtureRows" Content="Remove fixtures" Style="{StaticResource Remove}"
+                        ToolTip="Remove highlighted fixtures from their circuits."/>
+                <Button Name="btnSelectPanelsInModel" Content="Select panels in model"
+                        ToolTip="Select highlighted panels without changing the view, then edit them in Revit Properties."/>
+                <Button Name="btnShowPanelsInView" Content="Show panels in Revit" ToolTip="Select highlighted panels and zoom to them."/>
+              </UniformGrid>
+              <Separator/>
+              <TextBlock Text="Revit selection" Style="{StaticResource Heading}"/>
+              <TextBlock Text="These actions use fixtures selected in the model, not highlighted rows." Style="{StaticResource Hint}"/>
+              <Button Name="btnAddRevitSelection" Content="Add uncircuited fixtures to target" Style="{StaticResource Primary}"/>
+              <UniformGrid Columns="2">
+                <Button Name="btnReassignRevitSelection" Content="Reassign to target"/>
+                <Button Name="btnRemoveRevitSelection" Content="Remove from target" Style="{StaticResource Remove}"/>
+                <Button Name="btnMoveCircuitsToPanel" Content="Move circuits by list..." ToolTip="Choose a panel for the selected fixtures' existing circuits."/>
+                <Button Name="btnPickPanelInView" Content="Move by picking panel" ToolTip="Pick a panel in the view for the selected fixtures' existing circuits."/>
+              </UniformGrid>
+              <Button Name="btnCreateCircuit" Content="Create circuit from selection..." ToolTip="Highlight a panel first to assign the new circuit to it."/>
+              <Button Name="btnRemoveSelectionFromAllCircuits" Content="Remove selection from all circuits" Style="{StaticResource Remove}"/>
+              <Separator/>
+              <Button Name="btnCreateSchedule" Content="Create panel schedule..."/>
+            </StackPanel>
+          </ScrollViewer>
+        </TabItem>
+        <TabItem Header="Panels">
+          <ScrollViewer Style="{StaticResource TabBody}">
+            <StackPanel>
+              <TextBlock Text="Rename panels" Style="{StaticResource Heading}"/>
+              <TextBlock Style="{StaticResource Hint}" Text="Highlight panel rows in the list. Turn on Show empty panels to include unused panels. Unassigned groups cannot be renamed."/>
+              <Button Name="btnRenamePanel" Content="Rename one highlighted panel..."/>
+              <Separator/>
+              <TextBlock Text="Batch rename highlighted panels" Style="{StaticResource Heading}"/>
+              <TextBlock Style="{StaticResource Hint}" Text="Find matches exact text, including case. Leave Find blank to skip replacement, or Replace with blank to delete matches."/>
+              <Label Content="Find" Target="{Binding ElementName=tbPanelFind}"/>
+              <TextBox Name="tbPanelFind" Margin="0,0,0,8"/>
+              <Label Content="Replace with" Target="{Binding ElementName=tbPanelReplace}"/>
+              <TextBox Name="tbPanelReplace" Margin="0,0,0,8"/>
+              <UniformGrid Columns="2" Margin="0,0,0,10">
+                <StackPanel Margin="0,0,5,0">
+                  <Label Content="Prefix" Target="{Binding ElementName=tbPanelPrefix}"/>
+                  <TextBox Name="tbPanelPrefix"/>
+                </StackPanel>
+                <StackPanel Margin="5,0,0,0">
+                  <Label Content="Suffix" Target="{Binding ElementName=tbPanelSuffix}"/>
+                  <TextBox Name="tbPanelSuffix"/>
+                </StackPanel>
+              </UniformGrid>
+              <Button Name="btnBulkRenamePanels" Content="Preview bulk rename..." Style="{StaticResource Primary}"/>
+              <TextBlock Style="{StaticResource Hint}" Margin="2,8" Text="Replacement runs before prefix and suffix. Blank or duplicate names are blocked. Expand the preview details to check each change. Cancel leaves the model unchanged; one Undo reverses the batch."/>
+              <Separator/>
+              <TextBlock Style="{StaticResource Hint}" Text="For other panel properties, use Actions → Select panels in model, then edit in the Revit Properties palette."/>
+            </StackPanel>
+          </ScrollViewer>
+        </TabItem>
+        <TabItem Header="Filter">
+          <ScrollViewer Style="{StaticResource TabBody}">
+            <StackPanel>
+              <TextBlock Text="Revit selection filter" Style="{StaticResource Heading}"/>
+              <TextBlock Style="{StaticResource Hint}" Text="Choose which fixture categories to keep in a mixed Revit selection. Applying the filter deselects items in other categories."/>
+              <CheckBox Name="chkCategoryFilter" Content="Filter before Revit selection actions" Margin="2,4,2,10"/>
+              <TextBlock Name="txtCategoryFilterSummary" Text="Category filter: -" Style="{StaticResource Hint}"/>
+              <Button Name="btnCategoryFilter" Content="Choose categories..."/>
+              <Button Name="btnApplyCategoryFilter" Content="Filter current Revit selection" Style="{StaticResource Primary}"/>
+            </StackPanel>
+          </ScrollViewer>
+        </TabItem>
+        <TabItem Header="Info">
+          <ScrollViewer Style="{StaticResource TabBody}">
+            <StackPanel>
+              <TextBlock Text="Rows and model selection" Style="{StaticResource Heading}"/>
+              <TextBlock Style="{StaticResource Hint}" Text="Click a circuit to set the target. Highlighted rows are independent of the selection in Revit. Use Locate Revit selection to find model items in the list."/>
+              <TextBlock Style="{StaticResource Hint}" Text="Yellow groups contain powered circuits without a panel. Filtering by panel family or type hides these groups."/>
+              <Separator/>
+              <TextBlock Text="Move existing circuits" Style="{StaticResource Heading}"/>
+              <TextBlock Style="{StaticResource Hint}" Text="Select fixtures or outlets in Revit, choose Move by picking panel, then pick a destination panel in the view. This moves existing circuits only."/>
+              <TextBlock Style="{StaticResource Hint}" Text="Alternatively, highlight circuit rows and choose Move circuits, or hold Alt and drag circuits to a panel."/>
+              <Separator/>
+              <TextBlock Text="Inline controls" Style="{StaticResource Heading}"/>
+              <TextBlock Style="{StaticResource Hint}" Text="Use + beside a circuit to add or reassign fixtures selected in Revit. Use − beside a fixture to remove it from its circuit."/>
+              <TextBlock Style="{StaticResource Hint}" Text="For large models, turn off Auto refresh and click Refresh after making changes in Revit."/>
+            </StackPanel>
+          </ScrollViewer>
+        </TabItem>
       </TabControl>
     </Grid>
-    <GroupBox Grid.Row="2" Header="Activity log" Margin="0,8,0,0"><ListBox Name="lbLog" FontFamily="Consolas" FontSize="11" Margin="6"/></GroupBox>
-    <TextBlock Grid.Row="3" Name="txtStatus" Text="Ready." Foreground="#444" Margin="2,6,2,0" TextWrapping="Wrap"/>
+    <Border Grid.Row="3" Style="{StaticResource Card}" Margin="0,8,0,0" Padding="8,4">
+      <Expander Header="Activity log" IsExpanded="True">
+        <ListBox Name="lbLog" Height="64" Margin="0,4,0,0" BorderThickness="0" FontFamily="Consolas"
+                 FontSize="12" Foreground="#344E68" AutomationProperties.Name="Activity log"/>
+      </Expander>
+    </Border>
+    <TextBlock Grid.Row="4" Name="txtStatus" Text="Ready." Foreground="#344E68" Margin="2,5,2,0"
+               TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
   </Grid>
 </Window>
